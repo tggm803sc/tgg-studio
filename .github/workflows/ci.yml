@@ -1,11 +1,16 @@
 name: CI
 
 on:
+  # Every branch and every pull request: the release and QA branches are not
+  # `main`, and a filter on `main` silently skipped the runs that matter.
   pull_request:
-    branches: [main]
   push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      refresh_lock:
+        description: Regenerate package-lock.json, verify it, commit it and push it back
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,6 +20,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  refresh-lock:
+    name: Refresh the lockfile
+    if: github.event_name == 'workflow_dispatch' && inputs.refresh_lock
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+      - name: Regenerate package-lock.json
+        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - name: Verify the regenerated lock
+        run: |
+          npm ci
+          npm test
+          npm run build
+          npm audit --audit-level=low
+      - name: Commit the lockfile
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package-lock.json
+          git diff --cached --quiet && exit 0
+          git commit -m "chore(deps): regenerate package-lock.json for vite 6.4.6"
+          git push origin "HEAD:${{ github.ref_name }}"
+
   test:
     name: Test and build
     runs-on: ubuntu-24.04
@@ -31,6 +68,8 @@ jobs:
         run: npm test
       - name: Build the studio bundle
         run: npm run build
+      - name: Audit the dependency tree
+        run: npm audit --audit-level=low
       - name: Prove the bundle exists
         run: |
           set -euo pipefail
