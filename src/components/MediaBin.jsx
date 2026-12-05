@@ -1,68 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import { formatTime } from '../editor'
-import { sceneAssets, titleAssets, musicAssets, mediaAssets, addMediaAsset, removeMediaAsset } from '../assets'
-import { PlusIcon, TrashIcon, UploadIcon } from './Icons'
+import { sceneAssets, titleAssets, musicAssets, mediaAssets, removeMediaAsset } from '../assets'
+import { importFiles } from '../importer'
+import { deleteMedia } from '../mediaStore'
+import { PlusIcon, TrashIcon, UploadIcon, SparkIcon } from './Icons'
 
 const TABS = [
-  { id: 'scenes', label: 'Scenes' },
-  { id: 'titles', label: 'Titles' },
-  { id: 'audio', label: 'Audio' },
   { id: 'media', label: 'Media' },
+  { id: 'scenes', label: 'Scenes' },
+  { id: 'titles', label: 'Text' },
+  { id: 'audio', label: 'Audio' },
 ]
-
-function readMediaFile(file) {
-  return new Promise((resolve, reject) => {
-    const isVideo = file.type.startsWith('video')
-    const url = URL.createObjectURL(file)
-    if (isVideo) {
-      const video = document.createElement('video')
-      video.src = url
-      video.muted = true
-      video.playsInline = true
-      video.preload = 'metadata'
-      video.onloadedmetadata = () => {
-        video.currentTime = Math.min(0.1, (video.duration || 1) / 2)
-      }
-      video.onseeked = () => {
-        resolve({
-          kind: 'video',
-          name: file.name.replace(/\.[^.]+$/, ''),
-          el: video,
-          url,
-          width: video.videoWidth,
-          height: video.videoHeight,
-          duration: video.duration,
-        })
-      }
-      video.onerror = () => {
-        URL.revokeObjectURL(url)
-        reject(new Error(`Could not read ${file.name}`))
-      }
-      return
-    }
-    if (file.type.startsWith('image')) {
-      const img = new Image()
-      img.src = url
-      img.onload = () =>
-        resolve({
-          kind: 'image',
-          name: file.name.replace(/\.[^.]+$/, ''),
-          el: img,
-          url,
-          width: img.naturalWidth,
-          height: img.naturalHeight,
-          duration: 6,
-        })
-      img.onerror = () => {
-        URL.revokeObjectURL(url)
-        reject(new Error(`Could not read ${file.name}`))
-      }
-      return
-    }
-    URL.revokeObjectURL(url)
-    reject(new Error(`${file.name} is not an image or video`))
-  })
-}
 
 // Imported stills and videos get a real thumbnail: you should see the frame you
 // brought in, not a colour chip.
@@ -115,56 +63,57 @@ function BinThumb({ asset }) {
   return (
     <span
       className={`bin-swatch ${asset.kind}`}
-      style={{ background: `linear-gradient(135deg, ${asset.swatch.join(', ')})` }}
+      style={{ background: `linear-gradient(135deg, ${(asset.swatch || ['#3ee0ff', '#0b100e', '#c6ff2e']).join(', ')})` }}
     >
-      {asset.kind === 'title' ? 'T' : asset.kind === 'music' ? '♪' : ''}
+      {asset.kind === 'title' ? 'T' : asset.kind === 'music' || asset.kind === 'audio' ? '♪' : ''}
     </span>
   )
 }
 
-export default function MediaBin({ onAdd, onImported, mediaVersion, onToast, activeTrackType }) {
-  const [tab, setTab] = useState('scenes')
+export default function MediaBin({ onAdd, onImported, mediaVersion, onToast, activeTrackType, onQuick }) {
+  const [tab, setTab] = useState('media')
   const [busy, setBusy] = useState(false)
   const inputRef = useRef(null)
+  const cameraRef = useRef(null)
   const [dragOver, setDragOver] = useState(false)
 
   void mediaVersion
 
   const lists = {
+    media: mediaAssets(),
     scenes: sceneAssets(),
     titles: titleAssets(),
-    audio: musicAssets(),
-    media: mediaAssets(),
+    audio: [...musicAssets(), ...mediaAssets().filter((a) => a.kind === 'audio')],
   }
 
   const ingest = async (files) => {
-    const usable = Array.from(files || []).filter(
-      (f) => f.type.startsWith('video') || f.type.startsWith('image'),
-    )
-    if (!usable.length) {
-      onToast('Drop an image or video file')
-      return
-    }
+    const usable = Array.from(files || [])
+    if (!usable.length) return
     setBusy(true)
-    const added = []
-    for (const file of usable) {
-      try {
-        const meta = await readMediaFile(file)
-        added.push(addMediaAsset(meta))
-      } catch (err) {
-        onToast(err.message)
+    try {
+      const { added, failed, unsaved } = await importFiles(usable)
+      if (added.length) {
+        setTab('media')
+        onImported()
+        const imported = `${added.length} clip${added.length > 1 ? 's' : ''} imported`
+        if (failed.length) onToast(`${imported} · ${failed.length} could not be read`)
+        else if (unsaved) onToast(`${imported} — this browser could not store ${unsaved} of them`)
+        else onToast(imported)
+      } else if (failed.length) {
+        onToast(failed[0].message)
+      } else {
+        onToast('Nothing usable — pick video, photos or audio')
       }
-    }
-    setBusy(false)
-    if (added.length) {
-      onImported()
-      setTab('media')
-      onToast(`${added.length} clip${added.length > 1 ? 's' : ''} imported`)
+    } catch (err) {
+      onToast(err.message || 'Import failed')
+    } finally {
+      setBusy(false)
     }
   }
 
-  const remove = (assetId) => {
+  const remove = async (assetId) => {
     removeMediaAsset(assetId)
+    await deleteMedia(assetId)
     onImported()
     onToast('Removed from bin')
   }
@@ -189,10 +138,12 @@ export default function MediaBin({ onAdd, onImported, mediaVersion, onToast, act
       }}
     >
       <div className="panel-head">
-        <h2>Media bin</h2>
-        <button className="mini-btn" onClick={() => inputRef.current?.click()} disabled={busy}>
-          <UploadIcon size={13} /> {busy ? 'Reading…' : 'Import'}
-        </button>
+        <h2>Media</h2>
+        <div className="bin-head-actions">
+          <button className="mini-btn" onClick={() => inputRef.current?.click()} disabled={busy}>
+            <UploadIcon size={13} /> {busy ? 'Reading…' : 'Import'}
+          </button>
+        </div>
       </div>
 
       <div className="bin-tabs" role="tablist">
@@ -211,8 +162,31 @@ export default function MediaBin({ onAdd, onImported, mediaVersion, onToast, act
       </div>
 
       <div className="bin-list">
+        {tab === 'media' && (
+          <>
+            <button className="quick-banner" onClick={onQuick}>
+              <SparkIcon size={15} />
+              <span>
+                <strong>Quick edit</strong>
+                <em>Auto-montage from your clips</em>
+              </span>
+            </button>
+            <div className="import-row">
+              <button className="import-tile" onClick={() => inputRef.current?.click()}>
+                <UploadIcon size={17} />
+                <span>Files</span>
+              </button>
+              <button className="import-tile" onClick={() => cameraRef.current?.click()}>
+                <span className="cam-glyph">◉</span>
+                <span>Camera</span>
+              </button>
+            </div>
+          </>
+        )}
+
         {items.map((asset) => {
-          const dragOk = activeTrackType === 'audio' ? asset.kind === 'music' : asset.kind !== 'music'
+          const trackKind = asset.kind === 'music' || asset.kind === 'audio' ? 'audio' : asset.kind === 'title' ? 'text' : 'video'
+          const dragOk = activeTrackType === trackKind || activeTrackType === undefined
           return (
             <div
               key={asset.id}
@@ -229,14 +203,17 @@ export default function MediaBin({ onAdd, onImported, mediaVersion, onToast, act
               <span className="bin-copy">
                 <strong>{asset.name}</strong>
                 <em>
-                  {asset.kind === 'music' ? `${asset.bpm} BPM` : formatTime(asset.duration)}
-                  {asset.kind === 'video' ? ' · video' : asset.kind === 'image' ? ' · image' : ''}
+                  {asset.kind === 'music'
+                    ? `${asset.bpm} BPM`
+                    : asset.kind === 'audio'
+                      ? `${formatTime(asset.duration)} · audio`
+                      : `${formatTime(asset.duration)}${asset.kind === 'title' ? '' : ` · ${asset.kind}`}`}
                 </em>
               </span>
               <button className="bin-add" onClick={() => onAdd(asset.id)} aria-label={`Add ${asset.name}`}>
                 <PlusIcon size={13} />
               </button>
-              {asset.kind === 'image' || asset.kind === 'video' ? (
+              {asset.kind === 'image' || asset.kind === 'video' || asset.kind === 'audio' ? (
                 <button className="bin-del" onClick={() => remove(asset.id)} aria-label={`Remove ${asset.name}`}>
                   <TrashIcon size={12} />
                 </button>
@@ -245,13 +222,13 @@ export default function MediaBin({ onAdd, onImported, mediaVersion, onToast, act
           )
         })}
 
-        {tab === 'media' && items.length === 0 && (
+        {tab === 'media' && lists.media.length === 0 && (
           <div className="bin-empty">
-            <p>Drop your own clips here</p>
+            <p>Bring in your footage</p>
+            <span>Videos, photos and audio stay on this device. Imports survive a reload.</span>
             <button className="mini-btn" onClick={() => inputRef.current?.click()}>
               Choose files
             </button>
-            <span>Images and video stay local to this tab.</span>
           </div>
         )}
       </div>
@@ -259,8 +236,19 @@ export default function MediaBin({ onAdd, onImported, mediaVersion, onToast, act
       <input
         ref={inputRef}
         type="file"
-        accept="image/*,video/*"
+        accept="video/*,image/*,audio/*"
         multiple
+        hidden
+        onChange={(e) => {
+          ingest(e.target.files)
+          e.target.value = ''
+        }}
+      />
+      <input
+        ref={cameraRef}
+        type="file"
+        accept="video/*"
+        capture="environment"
         hidden
         onChange={(e) => {
           ingest(e.target.files)

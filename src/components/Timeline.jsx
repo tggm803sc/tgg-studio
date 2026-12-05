@@ -1,28 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { projectDuration, formatTime, snapTime as snapTo } from '../editor'
-import { getAsset, assetLabel } from '../assets'
-import { drawAsset } from '../assets'
+import { getAsset, assetLabel, drawAsset } from '../assets'
+import { beatTimesForAsset } from '../analyze'
+import { transitionLabel } from '../transitions'
 import { LockIcon } from './Icons'
 
-const ROW_VIDEO = 58
-const ROW_AUDIO = 46
+const ROW_VIDEO = 56
+const ROW_TEXT = 42
+const ROW_AUDIO = 44
 
-const rowHeight = (track) => (track.type === 'audio' ? ROW_AUDIO : ROW_VIDEO)
+const rowHeight = (track) => (track.type === 'audio' ? ROW_AUDIO : track.type === 'text' ? ROW_TEXT : ROW_VIDEO)
 
 const TICK_STEPS = [0.5, 1, 2, 5, 10, 15, 30, 60, 120]
 
-function ClipThumb({ clip, trackType }) {
+const KIND_TO_TRACK = { video: 'video', image: 'video', scene: 'video', title: 'text', music: 'audio', audio: 'audio' }
+
+function ClipThumb({ clip, trackType, kind }) {
   const ref = useRef(null)
   const asset = getAsset(clip.assetId)
 
   useEffect(() => {
-    if (trackType === 'audio' || asset?.kind === 'title') return
+    if (trackType === 'audio' || asset?.kind === 'title' || trackType === 'text') return
     const canvas = ref.current
     if (!canvas || !asset) return
     const ctx = canvas.getContext('2d')
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
     const w = 132
-    const h = 74
+    const h = 72
     canvas.width = w * dpr
     canvas.height = h * dpr
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -41,9 +45,9 @@ function ClipThumb({ clip, trackType }) {
       }
     }
     return undefined
-  }, [asset, clip, trackType])
+  }, [asset, clip, trackType, kind])
 
-  if (asset?.kind === 'title') {
+  if (trackType === 'text' || asset?.kind === 'title') {
     return (
       <div className="clip-title-chip" aria-hidden="true">
         <span>T</span>
@@ -82,12 +86,23 @@ export default function Timeline({
   onZoomSet,
   playheadRef,
   snap,
+  beatVersion,
 }) {
   const scrollRef = useRef(null)
   const innerRef = useRef(null)
   const dragRef = useRef(null)
   const zoomAnchor = useRef(null)
   const duration = projectDuration(project)
+  // the tempo of whatever soundtrack is on the timeline, for the header chip
+  const tempo = useMemo(() => {
+    const assets = project.tracks
+      .filter((t) => t.type === 'audio')
+      .flatMap((t) => t.clips)
+      .map((c) => getAsset(c.assetId))
+      .filter(Boolean)
+    const found = assets.find((asset) => Number(asset.bpm) > 0)
+    return found ? Math.round(found.bpm) : 0
+  }, [project, beatVersion])
   const canvasSpan = Math.max(duration + 2, 18)
   const width = canvasSpan * pxPerSec
 
@@ -224,8 +239,8 @@ export default function Timeline({
     if (!assetId) return
     const asset = getAsset(assetId)
     if (!asset) return
-    const isMusic = asset.kind === 'music'
-    if (isMusic !== (track.type === 'audio')) return
+    const wanted = KIND_TO_TRACK[asset.kind] || 'video'
+    if (wanted !== track.type) return
     onDropAsset(assetId, track.id, Math.max(0, timeAt(e.clientX)))
   }
 
@@ -236,6 +251,11 @@ export default function Timeline({
         <span className="tl-meta">
           {project.tracks.reduce((n, t) => n + t.clips.length, 0)} clips · {formatTime(duration)}
         </span>
+        {tempo > 0 && (
+          <span className="tl-tempo" title="Detected tempo — quick edit can cut on this grid">
+            ♩ {tempo} BPM
+          </span>
+        )}
         <div className="tl-zoom">
           <span className="zoom-hint">Ctrl + scroll</span>
           <button className="mini-btn" onClick={() => onZoom(-1)} aria-label="Zoom out" title="Zoom out (−)">
@@ -257,7 +277,7 @@ export default function Timeline({
           {project.tracks.map((track) => (
             <div key={track.id} className={`tl-label ${track.type}`} style={{ height: rowHeight(track) }}>
               <span>{track.name}</span>
-              <em>{track.type === 'audio' ? 'audio' : 'video'}</em>
+              <em>{track.type === 'text' ? 'text' : track.type}</em>
             </div>
           ))}
         </div>
@@ -291,29 +311,63 @@ export default function Timeline({
                 }}
                 onDrop={(e) => handleDrop(e, track)}
               >
+                {track.type === 'audio' &&
+                  track.clips.flatMap((clip) => {
+                    const asset = getAsset(clip.assetId)
+                    const beats = beatTimesForAsset(asset)
+                    if (!beats.length) return []
+                    const speed = clip.speed || 1
+                    const inPoint = clip.inPoint || 0
+                    return beats
+                      .map((b) => clip.start + (b - inPoint) / speed)
+                      .filter((t) => t >= clip.start - 1e-3 && t < clip.start + clip.duration)
+                      .map((t) => (
+                        <span
+                          key={`${clip.id}-beat-${t.toFixed(3)}`}
+                          className="beat-mark"
+                          style={{ left: t * pxPerSec }}
+                          aria-hidden="true"
+                        />
+                      ))
+                  })}
                 {track.clips.map((clip) => {
                   const asset = getAsset(clip.assetId)
                   const selected = clip.id === selectedId
+                  const speed = clip.speed || 1
                   return (
                     <div
                       key={clip.id}
                       className={`clip ${selected ? 'sel' : ''} ${track.type}`}
                       style={{
                         left: clip.start * pxPerSec,
-                        width: Math.max(22, clip.duration * pxPerSec),
+                        width: Math.max(24, clip.duration * pxPerSec),
                       }}
                       onPointerDown={(e) => beginMove(e, clip, track)}
                       onDoubleClick={(e) => {
                         e.stopPropagation()
                         onSeek(clip.start)
                       }}
-                      title={`${assetLabel(clip)} · ${clip.duration.toFixed(2)}s`}
+                      title={`${assetLabel(clip)} · ${clip.duration.toFixed(2)}s${
+                        speed !== 1 ? ` · ${speed}x` : ''
+                      }`}
+                      data-clip-id={clip.id}
                     >
-                      <ClipThumb clip={clip} trackType={track.type} />
+                      <ClipThumb clip={clip} trackType={track.type} kind={asset?.kind} />
                       <span className="clip-shade" />
                       <span className="clip-name">{assetLabel(clip)}</span>
                       <span className="clip-len">{formatTime(clip.duration)}</span>
-                      {clip.filter && clip.filter !== 'none' && <span className="clip-flag">fx</span>}
+                      {speed !== 1 && <span className="clip-flag speed">{speed}x</span>}
+                      {clip.transition && clip.transition !== 'none' && (
+                        <span className="clip-flag fx" title={`${transitionLabel(clip.transition)} in`}>
+                          {clip.transition[0].toUpperCase()}
+                        </span>
+                      )}
+                      {clip.filter && clip.filter !== 'none' && <span className="clip-flag grade">◐</span>}
+                      {asset && asset.kind === 'audio' && Number(asset.bpm) > 0 && (
+                        <span className="clip-flag bpm" title={`${Math.round(asset.bpm)} BPM detected`}>
+                          {Math.round(asset.bpm)}
+                        </span>
+                      )}
                       {!asset && <span className="clip-flag warn">!</span>}
                       <button
                         className="trim left"
@@ -340,7 +394,7 @@ export default function Timeline({
 
       <div className="tl-foot">
         <LockIcon size={11} />
-        <span>Drag clips to move · drag edges to trim · double-click to jump to the clip · Del removes</span>
+        <span>Drag to move · drag edges to trim · double-click to jump · Del removes · S splits</span>
       </div>
     </section>
   )

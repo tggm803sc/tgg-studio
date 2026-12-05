@@ -14,6 +14,7 @@ export default function Preview({
   registerDraw,
   hasClips,
   stageRef,
+  missing = 0,
 }) {
   const canvasRef = useRef(null)
   const scrubRef = useRef(null)
@@ -116,7 +117,12 @@ export default function Preview({
         {!hasClips && (
           <div className="preview-empty">
             <p>Empty timeline</p>
-            <span>Drag a scene from the bin onto the timeline to start the cut.</span>
+            <span>Import footage or drag a scene onto the timeline to start the cut.</span>
+          </div>
+        )}
+        {missing > 0 && (
+          <div className="preview-warn">
+            {missing} clip{missing > 1 ? 's need' : ' needs'} media that is not in this browser
           </div>
         )}
         <div className="preview-badges">

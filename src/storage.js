@@ -1,5 +1,4 @@
-import { seedProject } from './editor.js'
-import { dropMissingMedia } from './assets.js'
+import { normalizeProject, seedProject } from './editor.js'
 
 const KEY = 'tgg-studio:project:v1'
 const SETTINGS_KEY = 'tgg-studio:settings:v1'
@@ -74,7 +73,7 @@ export function loadProject() {
     if (!raw) return seedProject()
     const parsed = JSON.parse(raw)
     if (!parsed || !Array.isArray(parsed.tracks)) return seedProject()
-    return dropMissingMedia(parsed)
+    return normalizeProject(parsed)
   } catch {
     return seedProject()
   }

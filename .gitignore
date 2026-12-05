@@ -8,3 +8,8 @@ dist/
 .DS_Store
 shots/
 artifacts/
+release/
+integration/
+qa-media/
+qa-out/
+qa-shots/

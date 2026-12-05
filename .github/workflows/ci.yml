@@ -1,10 +1,10 @@
 name: CI
 
 on:
+  # Every branch and every pull request: the release and QA branches are not
+  # `main`, and a filter on `main` silently skipped the runs that matter.
   pull_request:
-    branches: [main]
   push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -31,6 +31,8 @@ jobs:
         run: npm test
       - name: Build the studio bundle
         run: npm run build
+      - name: Audit the dependency tree
+        run: npm audit --audit-level=low
       - name: Prove the bundle exists
         run: |
           set -euo pipefail
