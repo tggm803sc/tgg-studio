@@ -40,3 +40,48 @@ test('a blocked media store fails with a message instead of hanging', async () =
   const quick = withTimeout(Promise.resolve('ok'), 500, 'unused')
   assert.equal(await quick, 'ok', 'a working open is unaffected')
 })
+
+
+test('image and audio probes time out and release their temporary object URLs', async () => {
+  const originalDocument = globalThis.document;
+  const originalImage = globalThis.Image;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const originalCreate = URL.createObjectURL;
+  const originalRevoke = URL.revokeObjectURL;
+  const revoked = [];
+  let urlId = 0;
+
+  globalThis.document = {
+    createElement: (tag) => ({ tag, preload: '', src: '', onloadedmetadata: null, onerror: null }),
+  };
+  globalThis.Image = class {
+    constructor() { this.onload = null; this.onerror = null; this.src = ''; }
+  };
+  URL.createObjectURL = () => `blob:test-${++urlId}`;
+  URL.revokeObjectURL = (url) => revoked.push(url);
+  globalThis.setTimeout = (fn) => {
+    queueMicrotask(fn);
+    return 123;
+  };
+  globalThis.clearTimeout = () => {};
+
+  try {
+    await assert.rejects(
+      (await import('../src/importer.js')).probeFile({ name: 'stalled.png', type: 'image/png' }),
+      /Could not read stalled\.png/,
+    );
+    await assert.rejects(
+      (await import('../src/importer.js')).probeFile({ name: 'stalled.wav', type: 'audio/wav' }),
+      /Could not read stalled\.wav/,
+    );
+    assert.deepEqual(revoked, ['blob:test-1', 'blob:test-2']);
+  } finally {
+    globalThis.document = originalDocument;
+    globalThis.Image = originalImage;
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    URL.createObjectURL = originalCreate;
+    URL.revokeObjectURL = originalRevoke;
+  }
+});
