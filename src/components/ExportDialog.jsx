@@ -39,7 +39,7 @@ export default function ExportDialog({ project, onClose, onToast }) {
     [],
   )
 
-  const start = async () => {
+  const start = async (overrides = {}) => {
     cancelled.current = false
     setState('rendering')
     setProgress(0)
@@ -49,6 +49,7 @@ export default function ExportDialog({ project, onClose, onToast }) {
         fps,
         audio: withAudio,
         bitrate: QUALITY[quality].bitrate,
+        ...overrides,
         onProgress: setProgress,
         isCancelled: () => cancelled.current,
       })
@@ -140,7 +141,7 @@ export default function ExportDialog({ project, onClose, onToast }) {
 
             {error && <p className="modal-warn">{error}</p>}
 
-            <button className="primary-btn wide" onClick={start} disabled={!supported}>
+            <button className="primary-btn wide" onClick={() => start()} disabled={!supported}>
               Start export
             </button>
           </div>
@@ -177,8 +178,11 @@ export default function ExportDialog({ project, onClose, onToast }) {
             <video className="export-preview" src={result.url} controls loop playsInline />
             {result.audioRequested && !result.audioIncluded && (
               <p className="modal-warn">
-                The soundtrack was skipped: the browser kept audio suspended while recording. Click anywhere on the
-                page, then export again to capture sound.
+                This file has no soundtrack.{' '}
+                {result.container === 'mp4'
+                  ? 'This browser records MP4 video but drops the audio track while muxing.'
+                  : 'The recorder produced no audio frames for this cut.'}{' '}
+                Use “Export with sound” to record the same cut as WebM, which keeps the music.
               </p>
             )}
             {result.container === 'webm' && (
@@ -197,6 +201,11 @@ export default function ExportDialog({ project, onClose, onToast }) {
               >
                 <DownloadIcon size={15} /> Download
               </button>
+              {result.audioRequested && !result.audioIncluded && (
+                <button className="ghost-btn" onClick={() => start({ mimeType: 'video/webm;codecs=vp9,opus' })}>
+                  Export with sound
+                </button>
+              )}
               <button className="ghost-btn" onClick={() => setState('idle')}>
                 Export again
               </button>
@@ -211,7 +220,7 @@ export default function ExportDialog({ project, onClose, onToast }) {
           <div className="modal-body">
             <p className="modal-warn">{error}</p>
             <div className="modal-actions">
-              <button className="primary-btn" onClick={start}>
+              <button className="primary-btn" onClick={() => start()}>
                 Try again
               </button>
               <button className="ghost-btn" onClick={() => setState('idle')}>
