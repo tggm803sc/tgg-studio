@@ -1,19 +1,80 @@
 import { drawProjectFrame } from './render'
-import { pauseAllVideos, syncVideoElements } from './media'
-import { projectDuration } from './editor'
+import { pauseAllVideos, syncMediaElements } from './media'
+import { projectDuration, sourceTime } from './editor'
 import { getAsset } from './assets'
 import { scheduleSpan } from './audio'
+import { containerOf, finalizeRecording, safeFilename } from './exportFile.js'
 
+// Container preference: MP4 (H.264/AAC) plays everywhere including Android
+// galleries; WebM is the reliable fallback everywhere else.
 const CANDIDATES = [
+  'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+  'video/mp4;codecs=avc1.42E01E',
+  'video/mp4',
   'video/webm;codecs=vp9,opus',
   'video/webm;codecs=vp8,opus',
   'video/webm',
-  'video/mp4',
 ]
 
+let cachedMime
+
+/**
+ * Choose a container that this browser will actually record.
+ *
+ * `MediaRecorder.isTypeSupported()` lies in Chrome: it reports H.264 MP4 as
+ * supported and then the constructor throws "not supported". The only honest
+ * test is to construct a throwaway recorder on a real canvas stream, so that is
+ * what we do — once, then cache it.
+ */
 export function pickMimeType() {
-  if (typeof MediaRecorder === 'undefined') return ''
-  return CANDIDATES.find((m) => MediaRecorder.isTypeSupported(m)) || ''
+  if (cachedMime !== undefined) return cachedMime
+  if (typeof MediaRecorder === 'undefined' || typeof document === 'undefined') return ''
+  let probe = null
+  let stream = null
+  try {
+    probe = document.createElement('canvas')
+    probe.width = 16
+    probe.height = 16
+    stream = probe.captureStream(1)
+    for (const mime of CANDIDATES) {
+      try {
+        const recorder = new MediaRecorder(stream, { mimeType: mime })
+        // constructing is the whole test; never start it
+        recorder.ondataavailable = null
+        cachedMime = mime
+        return cachedMime
+      } catch {
+        /* try the next container */
+      }
+    }
+  } catch {
+    /* captureStream unavailable: fall through */
+  } finally {
+    if (stream) stream.getTracks().forEach((t) => t.stop())
+  }
+  cachedMime = ''
+  return cachedMime
+}
+
+/** Build a recorder with the first container that really works. */
+function createRecorder(stream, options) {
+  const preferred = options.mimeType || ''
+  const order = preferred ? [preferred, ...CANDIDATES.filter((m) => m !== preferred)] : CANDIDATES
+  let lastError = null
+  for (const mime of order) {
+    try {
+      const recorder = new MediaRecorder(stream, { ...options, mimeType: mime })
+      return { recorder, mimeType: mime }
+    } catch (err) {
+      lastError = err
+    }
+  }
+  try {
+    const recorder = new MediaRecorder(stream, options)
+    return { recorder, mimeType: recorder.mimeType || 'video/webm' }
+  } catch (err) {
+    throw lastError || err
+  }
 }
 
 export function canExport() {
@@ -26,9 +87,75 @@ export function canExport() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+const bufferCache = new Map()
+
+async function decodeAudio(ac, asset) {
+  if (bufferCache.has(asset.id)) return bufferCache.get(asset.id)
+  const blob = asset.blob
+  if (!blob) throw new Error('no source audio')
+  const data = await blob.arrayBuffer()
+  const buffer = await ac.decodeAudioData(data.slice(0))
+  bufferCache.set(asset.id, buffer)
+  return buffer
+}
+
 /**
- * Record the timeline to a downloadable video by drawing frames in real time
- * onto a canvas and capturing it together with the synthesized soundtrack.
+ * Mix the audio tracks into `destination`.
+ * - procedural music styles are scheduled from the synth
+ * - imported audio files are decoded once and scheduled with clip speed/volume
+ */
+async function buildSoundtrack(project, ac, destination) {
+  let sources = 0
+  const audioTracks = project.tracks.filter((t) => t.type === 'audio')
+  for (const track of audioTracks) {
+    for (const clip of track.clips) {
+      if (clip.muted) continue
+      const asset = getAsset(clip.assetId)
+      if (!asset) continue
+      const when = ac.currentTime + 0.1 + clip.start
+      const gainValue = clip.volume == null ? 0.8 : clip.volume
+      if (asset.kind === 'music') {
+        scheduleSpan(ac, destination, { style: asset.style, bpm: asset.bpm }, when, clip.duration, gainValue)
+        sources += 1
+        continue
+      }
+      if (asset.kind === 'audio' && asset.blob) {
+        try {
+          const buffer = await decodeAudio(ac, asset)
+          const src = ac.createBufferSource()
+          src.buffer = buffer
+          src.playbackRate.value = Math.max(0.25, Math.min(4, clip.speed || 1))
+          const gain = ac.createGain()
+          gain.gain.value = gainValue
+          if (clip.fadeOut) {
+            const end = when + clip.duration
+            gain.gain.setValueAtTime(gainValue, Math.max(when, end - 0.5))
+            gain.gain.linearRampToValueAtTime(0.0001, end)
+          }
+          src.connect(gain)
+          gain.connect(destination)
+          const offset = Math.max(0, Math.min(clip.inPoint || 0, Math.max(0, buffer.duration - 0.05)))
+          const span = Math.min(
+            Math.max(0.05, clip.duration * (clip.speed || 1)),
+            Math.max(0.05, buffer.duration - offset),
+          )
+          src.start(when, offset, span)
+          sources += 1
+        } catch (err) {
+          console.warn('[export] could not decode', asset.name, err && err.message)
+        }
+      }
+    }
+  }
+  return sources
+}
+
+/**
+ * Record the timeline to a real video file.
+ *
+ * The compositor draws every frame at the export frame rate onto a canvas; the
+ * canvas stream (plus the mixed audio graph) is captured with MediaRecorder.
+ * Capture is wall-clock, so a 30s cut takes about 30s to record.
  */
 export async function exportProject(project, options = {}) {
   const fps = options.fps || project.fps || 30
@@ -47,7 +174,6 @@ export async function exportProject(project, options = {}) {
   if (!ctx) throw new Error('Canvas 2D is unavailable')
 
   const stream = canvas.captureStream(fps)
-  const videoTrack = stream.getVideoTracks()[0]
 
   let audioCtx = null
   let audioIncluded = false
@@ -59,31 +185,16 @@ export async function exportProject(project, options = {}) {
         try {
           await audioCtx.resume()
         } catch {
-          /* handled by the state check below */
+          /* checked below */
         }
       }
       // A suspended context emits no audio frames, which stalls the muxer and
       // yields an empty recording. Only attach audio when it is really running.
       if (audioCtx.state === 'running') {
-        const audioDestination = audioCtx.createMediaStreamDestination()
-        project.tracks
-          .filter((t) => t.type === 'audio')
-          .forEach((track) => {
-            track.clips.forEach((clip) => {
-              const asset = getAsset(clip.assetId)
-              if (!asset || asset.kind !== 'music' || clip.muted) return
-              scheduleSpan(
-                audioCtx,
-                audioDestination,
-                { style: asset.style, bpm: asset.bpm },
-                audioCtx.currentTime + 0.08 + clip.start,
-                clip.duration,
-                clip.volume == null ? 0.8 : clip.volume,
-              )
-            })
-          })
-        const audioTrack = audioDestination.stream.getAudioTracks()[0]
-        if (audioTrack) {
+        const destination = audioCtx.createMediaStreamDestination()
+        const sources = await buildSoundtrack(project, audioCtx, destination)
+        const audioTrack = destination.stream.getAudioTracks()[0]
+        if (audioTrack && sources > 0) {
           stream.addTrack(audioTrack)
           audioIncluded = true
         }
@@ -91,11 +202,13 @@ export async function exportProject(project, options = {}) {
     }
   }
 
-  const mimeType = pickMimeType()
-  const recorder = new MediaRecorder(stream, {
-    ...(mimeType ? { mimeType } : {}),
+  const created = createRecorder(stream, {
     videoBitsPerSecond: bitrate,
+    audioBitsPerSecond: 128_000,
+    ...(options.mimeType ? { mimeType: options.mimeType } : {}),
   })
+  const recorder = created.recorder
+  const mimeType = created.mimeType
   const chunks = []
   recorder.ondataavailable = (e) => {
     if (e.data && e.data.size) chunks.push(e.data)
@@ -108,7 +221,7 @@ export async function exportProject(project, options = {}) {
   }
 
   drawProjectFrame(ctx, project, 0, canvas.width, canvas.height)
-  recorder.start(200)
+  recorder.start(250)
 
   const frames = Math.max(1, Math.round(duration * fps))
   const frameMs = 1000 / fps
@@ -121,14 +234,13 @@ export async function exportProject(project, options = {}) {
     } catch {
       /* already stopped */
     }
-  }, duration * 1000 + 20000)
+  }, duration * 1000 + 25000)
 
   for (let i = 0; i < frames; i += 1) {
     if (isCancelled()) break
     const t = i / fps
-    // imported videos play muted in real time and get drift-corrected here
     try {
-      syncVideoElements(project, t, true)
+      syncMediaElements(project, t, true)
     } catch {
       /* drawing continues with the last decoded frame */
     }
@@ -141,7 +253,7 @@ export async function exportProject(project, options = {}) {
   }
 
   onProgress(1)
-  await sleep(220)
+  await sleep(260)
   clearTimeout(watchdog)
   if (recorder.state !== 'inactive') recorder.stop()
   pauseAllVideos(project)
@@ -177,14 +289,17 @@ export async function exportProject(project, options = {}) {
     audio: audioIncluded,
     recorded: Math.round((performance.now() - startedAt) / 1000),
   })
-  return {
+
+  return finalizeRecording({
     blob,
-    duration,
     mimeType: mimeType || 'video/webm',
-    size: blob.size,
+    duration,
+    fps,
+    width: canvas.width,
+    height: canvas.height,
     audioIncluded,
     audioRequested: options.audioRequested || withAudio,
-  }
+  })
 }
 
 export function downloadBlob(blob, filename) {
@@ -198,7 +313,16 @@ export function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 4000)
 }
 
-export function safeFilename(name) {
-  const base = (name || 'tgg-cut').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-  return `${base || 'tgg-cut'}.webm`
+/** Frame under the playhead, used for project thumbnails and poster stills. */
+export function grabFrame(project, time, maxWidth = 640) {
+  const ratio = project.width / project.height
+  const width = Math.min(maxWidth, project.width)
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = Math.round(width / ratio)
+  const ctx = canvas.getContext('2d')
+  drawProjectFrame(ctx, project, time, canvas.width, canvas.height)
+  return canvas
 }
+
+export { containerOf, safeFilename, sourceTime }

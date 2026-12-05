@@ -8,3 +8,5 @@ dist/
 .DS_Store
 shots/
 artifacts/
+release/
+integration/

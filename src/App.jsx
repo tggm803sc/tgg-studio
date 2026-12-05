@@ -5,38 +5,86 @@ import Timeline from './components/Timeline'
 import Inspector from './components/Inspector'
 import ExportDialog from './components/ExportDialog'
 import Feed from './components/Feed'
+import ProjectDialog from './components/ProjectDialog'
+import QuickEditDialog from './components/QuickEditDialog'
 import PublishDialog from './components/PublishDialog'
 import { engine } from './audio'
-import { pauseAllVideos, syncVideoElements } from './media'
-import { loadProject, saveProject, loadSettings, saveSettings, loadPublished, savePublished } from './storage'
-import { getAsset } from './assets'
+import { pauseAllVideos, syncMediaElements } from './media'
+import { loadSettings, saveSettings, loadPublished, savePublished } from './storage'
+import { getAsset, hasAsset } from './assets'
 import { setAssetLookup } from './render'
+import { restoreMedia } from './importer'
+import { analysePendingAudio } from './analyze'
 import {
   addClip,
+  arrangeTrack,
   duplicateClip,
   emptyProject,
   findClip,
   formatTime,
   historyReducer,
+  joinClips,
   makeClip,
   moveClip,
   projectDuration,
   removeClip,
   setAspect,
+  setSpeed,
+  shiftClipOrder,
   splitClip,
   trimClip,
   updateClip,
 } from './editor'
-import { MuteIcon, RedoIcon, UndoIcon, VolumeIcon, FilmIcon, SplitIcon, TrashIcon, ShareIcon } from './components/Icons'
+import {
+  bootProject,
+  createProject,
+  deleteProjectEntry,
+  flushProject,
+  duplicateProjectEntry,
+  loadProjectById,
+  saveProjectEntry,
+  setCurrentProjectId,
+  thumbFromCanvas,
+  renameProject,
+} from './projects'
+import { planMontage } from './quickEdit'
+import {
+  MuteIcon,
+  RedoIcon,
+  UndoIcon,
+  VolumeIcon,
+  FilmIcon,
+  SplitIcon,
+  TrashIcon,
+  ShareIcon,
+  SparkIcon,
+  UploadIcon,
+  GridIcon,
+  PlusIcon,
+} from './components/Icons'
 
 setAssetLookup(getAsset)
 
 const ZOOM_STEPS = [16, 22, 30, 40, 54, 72, 96, 128, 170, 220, 300]
 
+const NAV = [
+  { id: 'media', label: 'Media', Icon: UploadIcon },
+  { id: 'cut', label: 'Cut', Icon: FilmIcon },
+  { id: 'timeline', label: 'Timeline', Icon: GridIcon },
+  { id: 'edit', label: 'Edit', Icon: SparkIcon },
+  { id: 'feed', label: 'Feed', Icon: ShareIcon },
+]
+
+const TRACK_FOR_KIND = { audio: 'audio', title: 'text', video: 'video', image: 'video', scene: 'video', music: 'audio' }
+
+function trackEnd(track) {
+  return track.clips.reduce((end, c) => Math.max(end, c.start + c.duration), 0)
+}
+
 export default function App() {
   const [history, dispatch] = useReducer(historyReducer, undefined, () => ({
     past: [],
-    present: loadProject(),
+    present: bootProject(emptyProject),
     future: [],
     pending: null,
   }))
@@ -49,12 +97,17 @@ export default function App() {
   const [settings, setSettings] = useState(loadSettings)
   const [mediaVersion, setMediaVersion] = useState(0)
   const [exportOpen, setExportOpen] = useState(false)
-  const [view, setView] = useState('studio')
-  const [feed, setFeed] = useState(loadPublished)
   const [publishOpen, setPublishOpen] = useState(false)
+  const [projectsOpen, setProjectsOpen] = useState(false)
+  const [quickOpen, setQuickOpen] = useState(false)
+  const [view, setView] = useState('studio')
+  const [tab, setTab] = useState('cut')
+  const [feed, setFeed] = useState(loadPublished)
   const [poster, setPoster] = useState('')
   const [toast, setToast] = useState(null)
   const [muted, setMuted] = useState(false)
+  const [saveState, setSaveState] = useState('idle')
+  const [beatVersion, setBeatVersion] = useState(0)
 
   const timeRef = useRef(0)
   const projectRef = useRef(project)
@@ -68,6 +121,7 @@ export default function App() {
   const playheadRef = useRef(null)
   const toastTimer = useRef(null)
   const saveTimer = useRef(null)
+  const thumbAt = useRef(0)
 
   const duration = projectDuration(project)
   const selection = useMemo(() => (selectedId ? findClip(project, selectedId) : null), [project, selectedId])
@@ -75,21 +129,18 @@ export default function App() {
   const showToast = useCallback((message) => {
     setToast(message)
     clearTimeout(toastTimer.current)
-    toastTimer.current = setTimeout(() => setToast(null), 2200)
+    toastTimer.current = setTimeout(() => setToast(null), 2400)
   }, [])
 
-  const paint = useCallback(
-    (t) => {
-      syncVideoElements(projectRef.current, t, playingRef.current, () => {
-        if (drawRef.current) drawRef.current(timeRef.current)
-      })
-      if (drawRef.current) drawRef.current(t)
-      if (playheadRef.current) {
-        playheadRef.current.style.transform = `translateX(${t * zoomRef.current}px)`
-      }
-    },
-    [],
-  )
+  const paint = useCallback((t) => {
+    syncMediaElements(projectRef.current, t, playingRef.current, () => {
+      if (drawRef.current) drawRef.current(timeRef.current)
+    })
+    if (drawRef.current) drawRef.current(t)
+    if (playheadRef.current) {
+      playheadRef.current.style.transform = `translateX(${t * zoomRef.current}px)`
+    }
+  }, [])
 
   const seek = useCallback(
     (t) => {
@@ -102,17 +153,71 @@ export default function App() {
     [paint],
   )
 
-  // paint whenever the project changes (so trims, filters, fills show instantly)
+  // Restore imported media from IndexedDB so reopened projects play.
+  useEffect(() => {
+    let alive = true
+    restoreMedia()
+      .then((ids) => {
+        if (!alive || !ids.length) return
+        setMediaVersion((v) => v + 1)
+        paint(timeRef.current)
+        showToast(`${ids.length} media file${ids.length > 1 ? 's' : ''} restored`)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [paint, showToast])
+
+  // Beat detection: decode every imported audio file once and hang the tempo and
+  // beat times on the asset, so markers and quick edit share one grid.
+  useEffect(() => {
+    let alive = true
+    analysePendingAudio()
+      .then((found) => {
+        if (!alive || !found.length) return
+        setBeatVersion((v) => v + 1)
+        showToast(`Beat grid ready: ${Math.round(found[0].bpm)} BPM`)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [mediaVersion, showToast])
+
   useEffect(() => {
     paint(timeRef.current)
   }, [project, paint])
 
-  // persist, debounced
+  // Debounced project save into the library (JSON only — media lives in IndexedDB).
   useEffect(() => {
     clearTimeout(saveTimer.current)
-    saveTimer.current = setTimeout(() => saveProject(project), 350)
+    setSaveState('saving')
+    saveTimer.current = setTimeout(() => {
+      const thumb = performance.now() - thumbAt.current > 5000 ? thumbFromCanvas(stageCanvasRef.current) : null
+      if (thumb) thumbAt.current = performance.now()
+      const result = saveProjectEntry(project, {
+        duration: projectDuration(project),
+        clips: project.tracks.reduce((n, t) => n + t.clips.length, 0),
+        thumb,
+      })
+      setCurrentProjectId(project.id)
+      setSaveState(result.status === 'failed' ? 'failed' : 'saved')
+    }, 450)
     return () => clearTimeout(saveTimer.current)
   }, [project])
+
+  // The library save is debounced by 450ms, so a reload or a closed tab inside
+  // that window dropped the last edit. pagehide fires for both, and the write is
+  // synchronous localStorage.
+  useEffect(() => {
+    const flush = () => {
+      clearTimeout(saveTimer.current)
+      flushProject(projectRef.current)
+    }
+    window.addEventListener('pagehide', flush)
+    return () => window.removeEventListener('pagehide', flush)
+  }, [])
 
   useEffect(() => {
     saveSettings(settings)
@@ -128,11 +233,15 @@ export default function App() {
       return
     }
     const dur = projectDuration(projectRef.current)
+    if (!dur) {
+      showToast('Add a clip first')
+      return
+    }
     if (timeRef.current >= dur - 0.02) seek(0)
     await engine.unlock()
     engine.setMuted(muted)
     setPlaying(true)
-  }, [playing, muted, seek])
+  }, [playing, muted, seek, showToast])
 
   // transport clock: drives canvas + playhead imperatively, state at ~10 Hz
   useEffect(() => {
@@ -166,7 +275,8 @@ export default function App() {
     return () => cancelAnimationFrame(raf)
   }, [playing, paint])
 
-  // simple soundtrack preview from the audio track under the playhead
+  // soundtrack preview: synthesized music styles only; imported audio plays via
+  // its own <audio> element inside syncMediaElements.
   useEffect(() => {
     if (!playing) {
       engine.pause()
@@ -180,6 +290,8 @@ export default function App() {
     if (asset && asset.kind === 'music') {
       engine.setMuted(muted)
       engine.play({ style: asset.style, bpm: asset.bpm })
+    } else {
+      engine.pause()
     }
     return () => engine.pause()
   }, [playing, muted])
@@ -188,7 +300,12 @@ export default function App() {
     engine.setMuted(muted)
   }, [muted])
 
+  // Mutations must chain: two adds fired in the same tick (a double tap, an
+  // import that drops several clips at once) have to build on each other, not
+  // on the project captured by the last render.
   const updateProject = useCallback((next, opts) => {
+    if (!next || next === projectRef.current) return
+    projectRef.current = next
     dispatch({ type: 'set', project: next, ...opts })
   }, [])
 
@@ -197,36 +314,83 @@ export default function App() {
     [updateProject],
   )
 
-  const onDropAsset = useCallback(
+  const addAssetAt = useCallback(
     (assetId, trackId, start) => {
       const asset = getAsset(assetId)
       if (!asset) return
-      const clip = makeClip(assetId, Math.max(0, start), asset.duration, {
-        ...(asset.kind === 'title' ? { text: asset.variant === 'lower' ? 'STUDIO 808' : 'SALT FLATS', subtitle: 'a TGG cut' } : {}),
-      })
-      const next = addClip(projectRef.current, trackId, clip)
-      updateProject(next)
+      const target =
+        projectRef.current.tracks.find((t) => t.id === trackId) ||
+        projectRef.current.tracks.find((t) => t.type === (TRACK_FOR_KIND[asset.kind] || 'video'))
+      if (!target) {
+        showToast('No compatible track')
+        return
+      }
+      const kindType = TRACK_FOR_KIND[asset.kind] || 'video'
+      const finalTrack =
+        projectRef.current.tracks.find((t) => t.id === target.id && t.type === kindType) ||
+        projectRef.current.tracks.find((t) => t.type === kindType)
+      if (!finalTrack) {
+        showToast('No compatible track')
+        return
+      }
+      const extras = {}
+      if (asset.kind === 'title') {
+        extras.text = asset.variant === 'caption' ? 'Your caption' : asset.variant === 'lower' ? 'STUDIO 808' : 'TGG CUT'
+        extras.subtitle = asset.variant === 'lower' ? 'a TGG cut' : ''
+        extras.layout = asset.layout || 'center'
+        extras.fadeIn = true
+        extras.fadeOut = true
+        extras.uppercase = asset.variant !== 'caption'
+      }
+      if (asset.kind === 'audio') extras.volume = 0.8
+      const clip = makeClip(assetId, Math.max(0, start), asset.duration, extras)
+      updateProject(addClip(projectRef.current, finalTrack.id, clip))
       setSelectedId(clip.id)
       showToast(`Added ${asset.name}`)
     },
     [updateProject, showToast],
   )
 
+  const onDropAsset = useCallback(
+    (assetId, trackId, start) => addAssetAt(assetId, trackId, start),
+    [addAssetAt],
+  )
+
   const onAddAsset = useCallback(
     (assetId) => {
       const asset = getAsset(assetId)
       if (!asset) return
-      const p = projectRef.current
-      const wantAudio = asset.kind === 'music'
-      const track = p.tracks.find((t) => (wantAudio ? t.type === 'audio' : t.type === 'video'))
+      const type = TRACK_FOR_KIND[asset.kind] || 'video'
+      const track = projectRef.current.tracks.find((t) => t.type === type)
       if (!track) {
         showToast('No compatible track')
         return
       }
-      const trackEnd = track.clips.reduce((end, c) => Math.max(end, c.start + c.duration), 0)
-      onDropAsset(assetId, track.id, Math.max(trackEnd, 0))
+      addAssetAt(assetId, track.id, trackEnd(track))
     },
-    [onDropAsset, showToast],
+    [addAssetAt, showToast],
+  )
+
+  const addTextAtPlayhead = useCallback(
+    (variant = 'caption') => {
+      const track = projectRef.current.tracks.find((t) => t.type === 'text')
+      if (!track) return
+      const start = Math.min(timeRef.current, Math.max(0, projectDuration(projectRef.current) - 0.4))
+      const extras = {
+        text: variant === 'caption' ? 'Your caption' : variant === 'lower' ? 'STUDIO 808' : 'TGG CUT',
+        subtitle: variant === 'lower' ? 'a TGG cut' : '',
+        layout: variant === 'caption' ? 'caption' : variant === 'lower' ? 'lower' : 'center',
+        fadeIn: true,
+        fadeOut: true,
+        uppercase: variant !== 'caption',
+      }
+      const clip = makeClip(variant === 'lower' ? 'lower' : variant === 'caption' ? 'caption' : 'title', start, 3.5, extras)
+      updateProject(addClip(projectRef.current, track.id, clip))
+      setSelectedId(clip.id)
+      setTab('edit')
+      showToast('Text overlay added — edit the copy in the inspector')
+    },
+    [updateProject, showToast],
   )
 
   const splitSelected = useCallback(() => {
@@ -246,12 +410,9 @@ export default function App() {
 
   const duplicateSelected = useCallback(() => {
     if (!selectedId) return
-    const p = projectRef.current
-    const found = findClip(p, selectedId)
-    const next = duplicateClip(p, selectedId)
-    updateProject(next)
-    if (found) setSelectedId(null)
-  }, [selectedId, updateProject])
+    updateProject(duplicateClip(projectRef.current, selectedId))
+    showToast('Clip duplicated')
+  }, [selectedId, updateProject, showToast])
 
   const deleteSelected = useCallback(() => {
     if (!selectedId) return
@@ -260,26 +421,142 @@ export default function App() {
     showToast('Clip deleted')
   }, [selectedId, updateProject, showToast])
 
-  const newProject = useCallback(() => {
-    const fresh = emptyProject()
-    dispatch({ type: 'load', project: fresh })
-    setSelectedId(null)
-    seek(0)
-    setPlaying(false)
-    showToast('New project')
-  }, [seek, showToast])
+  const joinSelected = useCallback(() => {
+    if (!selectedId) {
+      showToast('Select the first clip to combine')
+      return
+    }
+    const p = projectRef.current
+    const found = findClip(p, selectedId)
+    if (!found) return
+    const next = found.track.clips
+      .filter((c) => c.id !== selectedId)
+      .sort((a, b) => a.start - b.start)
+      .find((c) => c.start >= found.clip.start)
+    if (!next) {
+      showToast('No clip after this one on the track')
+      return
+    }
+    updateProject(joinClips(p, found.clip.id, next.id))
+    showToast('Clips combined')
+  }, [selectedId, updateProject, showToast])
 
-  const changeAspect = useCallback(
+  const moveOrder = useCallback(
+    (direction) => {
+      if (!selectedId) return
+      const next = shiftClipOrder(projectRef.current, selectedId, direction)
+      if (next !== projectRef.current) updateProject(next)
+    },
+    [selectedId, updateProject],
+  )
+
+  const closeGaps = useCallback(() => {
+    const p = projectRef.current
+    const track = p.tracks.find((t) => t.clips.some((c) => c.id === selectedId))
+    if (!track) {
+      showToast('Select a clip on the track to ripple')
+      return
+    }
+    updateProject(arrangeTrack(p, track.id, track.clips.map((c) => c.id)))
+    showToast(`${track.name} closed up`)
+  }, [selectedId, updateProject, showToast])
+
+  const loadProject = useCallback(
+    (next) => {
+      setPlaying(false)
+      engine.pause()
+      pauseAllVideos(projectRef.current)
+      dispatch({ type: 'load', project: next })
+      setCurrentProjectId(next.id)
+      setSelectedId(null)
+      timeRef.current = 0
+      setTime(0)
+      setView('studio')
+      setTab('cut')
+      paint(0)
+    },
+    [paint],
+  )
+
+  const newProject = useCallback(() => {
+    const fresh = createProject('Untitled cut', '9:16')
+    saveProjectEntry(fresh)
+    loadProject(fresh)
+    showToast('New project created')
+  }, [loadProject, showToast])
+
+  const openProject = useCallback(
     (id) => {
-      updateProject(setAspect(projectRef.current, id))
+      const next = loadProjectById(id)
+      if (!next) {
+        showToast('Project not found')
+        return
+      }
+      loadProject(next)
+      setProjectsOpen(false)
+      showToast(`Opened “${next.name}”`)
+    },
+    [loadProject, showToast],
+  )
+
+  const removeProject = useCallback(
+    (id) => {
+      const remaining = deleteProjectEntry(id)
+      if (projectRef.current.id === id) {
+        const fallback = remaining.length ? loadProjectById(remaining[0].id) : createProject('Untitled cut', '9:16')
+        loadProject(fallback)
+      }
+      showToast('Project deleted')
+    },
+    [loadProject, showToast],
+  )
+
+  const copyProject = useCallback(
+    (id) => {
+      const copy = duplicateProjectEntry(id)
+      if (copy) {
+        loadProject(copy)
+        setProjectsOpen(false)
+        showToast('Project duplicated')
+      }
+    },
+    [loadProject, showToast],
+  )
+
+  const renameCurrent = useCallback(
+    (name) => {
+      updateProject({ ...projectRef.current, name }, { history: false })
+      renameProject(projectRef.current.id, name)
     },
     [updateProject],
   )
 
-  const changeProject = useCallback(
-    (patch) => {
-      updateProject({ ...projectRef.current, ...patch })
+  const applyQuickEdit = useCallback(
+    (options) => {
+      const plan = planMontage(options)
+      if (!plan) {
+        showToast('Import a clip or image first')
+        return
+      }
+      saveProjectEntry(plan, {
+        duration: projectDuration(plan),
+        clips: plan.tracks.reduce((n, t) => n + t.clips.length, 0),
+      })
+      loadProject(plan)
+      setQuickOpen(false)
+      setSelectedId(plan.tracks[0].clips[0]?.id || null)
+      showToast('Quick cut assembled')
     },
+    [loadProject, showToast],
+  )
+
+  const changeAspect = useCallback(
+    (id) => updateProject(setAspect(projectRef.current, id)),
+    [updateProject],
+  )
+
+  const changeProject = useCallback(
+    (patch) => updateProject({ ...projectRef.current, ...patch }),
     [updateProject],
   )
 
@@ -292,24 +569,6 @@ export default function App() {
       setView(next)
     },
     [view],
-  )
-
-  // "Edit" on a reel drops that scene onto the timeline and jumps back to work
-  const remixScene = useCallback(
-    (assetId) => {
-      const asset = getAsset(assetId)
-      const p = projectRef.current
-      const track = p.tracks.find((t) => t.type === 'video')
-      if (!asset || !track) return
-      const trackEnd = track.clips.reduce((end, c) => Math.max(end, c.start + c.duration), 0)
-      const clip = makeClip(assetId, trackEnd, asset.duration || 12, {})
-      updateProject(addClip(p, track.id, clip))
-      setSelectedId(clip.id)
-      setView('studio')
-      seek(trackEnd)
-      showToast(`${asset.name} added to the timeline`)
-    },
-    [updateProject, seek, showToast],
   )
 
   const onZoom = useCallback((dir) => {
@@ -332,7 +591,6 @@ export default function App() {
     return active ? getAsset(active.assetId)?.name || '' : ''
   }, [])
 
-  // grab the frame under the playhead and centre-crop it to a 9:16 reel poster
   const capturePoster = useCallback(() => {
     paint(timeRef.current)
     const src = stageCanvasRef.current
@@ -343,7 +601,6 @@ export default function App() {
     const ctx = out.getContext('2d')
     ctx.fillStyle = '#04060a'
     ctx.fillRect(0, 0, out.width, out.height)
-
     const target = out.width / out.height
     const ratio = src.width / src.height
     let sw = src.width
@@ -395,17 +652,16 @@ export default function App() {
       setPlaying(false)
       engine.pause()
       pauseAllVideos(projectRef.current)
-      setView('feed')
+      switchView('feed')
       showToast('Published to the feed')
     },
-    [feed, poster, audioAtPlayhead, showToast],
+    [feed, poster, audioAtPlayhead, showToast, switchView],
   )
 
   const registerDraw = useCallback((fn) => {
     drawRef.current = fn
   }, [])
 
-  // keyboard shortcuts
   useEffect(() => {
     const onKey = (e) => {
       const tag = (e.target && e.target.tagName) || ''
@@ -415,6 +671,11 @@ export default function App() {
       if (meta && e.key.toLowerCase() === 'z') {
         e.preventDefault()
         dispatch({ type: e.shiftKey ? 'redo' : 'undo' })
+        return
+      }
+      if (meta && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        showToast(saveState === 'failed' ? 'Storage is full' : 'Project saved')
         return
       }
       if (e.key === ' ') {
@@ -438,6 +699,9 @@ export default function App() {
       } else if (e.key.toLowerCase() === 'd') {
         e.preventDefault()
         duplicateSelected()
+      } else if (e.key.toLowerCase() === 't') {
+        e.preventDefault()
+        addTextAtPlayhead('caption')
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedId) {
           e.preventDefault()
@@ -449,19 +713,51 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [togglePlay, seek, splitSelected, duplicateSelected, deleteSelected, selectedId, view, onZoom])
+  }, [
+    togglePlay,
+    seek,
+    splitSelected,
+    duplicateSelected,
+    deleteSelected,
+    addTextAtPlayhead,
+    selectedId,
+    view,
+    onZoom,
+    saveState,
+    showToast,
+  ])
 
   const totalClips = project.tracks.reduce((n, t) => n + t.clips.length, 0)
+  const missing = project.tracks.reduce(
+    (n, t) => n + t.clips.filter((c) => !hasAsset(c.assetId)).length,
+    0,
+  )
+  const activeNav = view === 'feed' ? 'feed' : tab
+
+  const onNav = useCallback(
+    (id) => {
+      if (id === 'feed') {
+        switchView('feed')
+        setTab('feed')
+        return
+      }
+      if (view === 'feed') switchView('studio')
+      setTab(id)
+    },
+    [switchView, view],
+  )
 
   return (
-    <div className={`studio${view === 'feed' ? ' feed-mode' : ''}`}>
+    <div className={`studio${view === 'feed' ? ' feed-mode' : ''}`} data-tab={activeNav}>
       <header className="topbar">
         <div className="brandmark">
           <span className="mark">
             <FilmIcon size={15} />
           </span>
-          <strong>TGG</strong>
-          <em>STUDIO</em>
+          <span className="brand-text">
+            <strong>TGG</strong>
+            <em>CUT STUDIO</em>
+          </span>
         </div>
 
         <div className="view-switch" role="tablist" aria-label="Workspace view">
@@ -485,16 +781,16 @@ export default function App() {
         </div>
 
         <div className="project-pill">
-          <span className="dot" />
+          <span className={`dot ${saveState === 'failed' ? 'warn' : ''}`} />
           <input
             className="project-name"
             value={project.name}
-            onChange={(e) => changeProject({ name: e.target.value })}
+            onChange={(e) => renameCurrent(e.target.value)}
             aria-label="Project name"
             maxLength={48}
           />
           <span className="project-meta">
-            {project.aspect} · {project.fps}fps · {formatTime(duration)}
+            {missing > 0 ? `${missing} missing` : `${project.aspect} · ${formatTime(duration)}`}
           </span>
         </div>
 
@@ -518,17 +814,20 @@ export default function App() {
             <RedoIcon size={17} />
           </button>
           <button
-            className="icon-btn"
+            className="icon-btn muted-toggle"
             onClick={() => setMuted((m) => !m)}
             aria-label={muted ? 'Unmute preview' : 'Mute preview'}
             aria-pressed={muted}
           >
             {muted ? <MuteIcon size={17} /> : <VolumeIcon size={17} />}
           </button>
-          <button className="ghost-btn" onClick={newProject}>
-            New
+          <button className="ghost-btn quick-btn" onClick={() => setQuickOpen(true)} title="Automatic montage">
+            <SparkIcon size={13} /> Quick
           </button>
-          <button className="ghost-btn" onClick={openPublish} title="Send the frame under the playhead to the feed">
+          <button className="ghost-btn" onClick={() => setProjectsOpen(true)} title="Project library">
+            Projects
+          </button>
+          <button className="ghost-btn publish-btn" onClick={openPublish} title="Send the frame to the feed">
             <ShareIcon size={13} /> Publish
           </button>
           <button className="primary-btn" onClick={() => setExportOpen(true)}>
@@ -537,81 +836,155 @@ export default function App() {
         </div>
       </header>
 
-      <div className="workspace">
-        <MediaBin
-          onAdd={onAddAsset}
-          onImported={() => setMediaVersion((v) => v + 1)}
-          mediaVersion={mediaVersion}
-          onToast={showToast}
-          activeTrackType={selection ? selection.track.type : 'video'}
-        />
+      {view === 'studio' ? (
+        <>
+          <div className="workspace">
+            <MediaBin
+              onAdd={onAddAsset}
+              onImported={() => {
+                setMediaVersion((v) => v + 1)
+                paint(timeRef.current)
+              }}
+              mediaVersion={mediaVersion}
+              onToast={showToast}
+              activeTrackType={selection ? selection.track.type : 'video'}
+              onQuick={() => setQuickOpen(true)}
+            />
 
-        <section className="stage">
-          <Preview
+            <section className="stage">
+              <Preview
+                project={project}
+                time={time}
+                playing={playing}
+                duration={duration}
+                onTogglePlay={togglePlay}
+                onSeek={seek}
+                onStep={(dir) => seek(timeRef.current + dir / (project.fps || 30))}
+                registerDraw={registerDraw}
+                hasClips={totalClips > 0}
+                stageRef={stageCanvasRef}
+                missing={missing}
+              />
+
+              <div className="stage-tools">
+                <button className="ghost-btn" onClick={() => addTextAtPlayhead('caption')} title="Add a caption (T)">
+                  <PlusIcon size={12} /> Text
+                </button>
+                <button className="ghost-btn" onClick={splitSelected} title="Split at playhead (S)">
+                  <SplitIcon size={12} /> Split
+                </button>
+                <button className="ghost-btn" onClick={joinSelected} title="Combine with the next clip">
+                  Join
+                </button>
+                <button className="ghost-btn" onClick={closeGaps} title="Ripple this track closed">
+                  Ripple
+                </button>
+                <button className="ghost-btn" onClick={deleteSelected} disabled={!selectedId}>
+                  <TrashIcon size={12} /> Delete
+                </button>
+                <span className="stage-hint">
+                  {selection
+                    ? `Selected: ${getAsset(selection.clip.assetId)?.name || 'missing media'}`
+                    : `${totalClips} clips on ${project.tracks.length} tracks`}
+                </span>
+              </div>
+            </section>
+
+            <Inspector
+              project={project}
+              clip={selection ? selection.clip : null}
+              track={selection ? selection.track : null}
+              onProjectChange={changeProject}
+              onAspect={changeAspect}
+              onChange={(changes) => selection && patchClip(selection.clip.id, changes)}
+              onSplit={splitSelected}
+              onDuplicate={duplicateSelected}
+              onDelete={deleteSelected}
+              onJoin={joinSelected}
+              onMoveOrder={moveOrder}
+              onSeek={seek}
+              onAddText={() => addTextAtPlayhead('caption')}
+              onSpeed={(value) =>
+                selection &&
+                updateProject(setSpeed(projectRef.current, selection.clip.id, value), { history: false })
+              }
+            />
+          </div>
+
+          <Timeline
             project={project}
             time={time}
-            playing={playing}
-            duration={duration}
-            onTogglePlay={togglePlay}
+            selectedId={selectedId}
+            onSelect={setSelectedId}
             onSeek={seek}
-            onStep={(dir) => seek(timeRef.current + dir / (project.fps || 30))}
-            registerDraw={registerDraw}
-            hasClips={totalClips > 0}
-            stageRef={stageCanvasRef}
+            onMoveClip={(clipId, trackId, start) =>
+              updateProject(moveClip(projectRef.current, clipId, trackId, start), { history: false })
+            }
+            onTrim={(clipId, edge, delta) => {
+              const asset = findClip(projectRef.current, clipId)
+              const source = asset ? getAsset(asset.clip.assetId) : null
+              updateProject(
+                trimClip(projectRef.current, clipId, edge, delta, { maxSource: source?.duration || 0 }),
+                { history: false },
+              )
+            }}
+            onDropAsset={onDropAsset}
+            onGestureStart={() => dispatch({ type: 'checkpoint' })}
+            onGestureEnd={() => dispatch({ type: 'commitCheckpoint' })}
+            onRemove={deleteSelected}
+            pxPerSec={pxPerSec}
+            onZoom={onZoom}
+            onZoomSet={onZoomSet}
+            playheadRef={playheadRef}
+            snap={settings.snap}
+            beatVersion={beatVersion}
           />
-          <div className="stage-tools">
-            <button className="ghost-btn" onClick={splitSelected} title="Split at playhead (S)">
-              <SplitIcon size={13} /> Split
-            </button>
-            <button className="ghost-btn" onClick={deleteSelected} disabled={!selectedId}>
-              <TrashIcon size={13} /> Delete
-            </button>
-            <span className="stage-hint">
-              {selection
-                ? `Selected: ${getAsset(selection.clip.assetId)?.name || 'missing media'}`
-                : `${totalClips} clips on ${project.tracks.length} tracks`}
-            </span>
-          </div>
-        </section>
+        </>
+      ) : (
+        <Feed onRemix={(assetId) => {
+          onAddAsset(assetId)
+          switchView('studio')
+          setTab('cut')
+        }} onNote={showToast} published={feed} />
+      )}
 
-        <Inspector
-          project={project}
-          clip={selection ? selection.clip : null}
-          track={selection ? selection.track : null}
-          onProjectChange={changeProject}
-          onAspect={changeAspect}
-          onChange={(changes) => selection && patchClip(selection.clip.id, changes)}
-          onSplit={splitSelected}
-          onDuplicate={duplicateSelected}
-          onDelete={deleteSelected}
-          onSeek={seek}
+      <nav className="app-nav" aria-label="Editor sections">
+        {NAV.filter((item) => item.id !== 'feed' || feed.length > 0).map(({ id, label, Icon }) => (
+          <button
+            key={id}
+            className={activeNav === id ? 'on' : ''}
+            onClick={() => onNav(id)}
+            aria-current={activeNav === id ? 'page' : undefined}
+          >
+            <Icon size={19} />
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
+
+      {projectsOpen && (
+        <ProjectDialog
+          currentId={project.id}
+          onClose={() => setProjectsOpen(false)}
+          onOpen={openProject}
+          onNew={() => {
+            newProject()
+            setProjectsOpen(false)
+          }}
+          onDelete={removeProject}
+          onDuplicate={copyProject}
         />
-      </div>
+      )}
 
-      <Timeline
-        project={project}
-        time={time}
-        selectedId={selectedId}
-        onSelect={setSelectedId}
-        onSeek={seek}
-        onMoveClip={(clipId, trackId, start) =>
-          updateProject(moveClip(projectRef.current, clipId, trackId, start), { history: false })
-        }
-        onTrim={(clipId, edge, delta) =>
-          updateProject(trimClip(projectRef.current, clipId, edge, delta), { history: false })
-        }
-        onDropAsset={onDropAsset}
-        onGestureStart={() => dispatch({ type: 'checkpoint' })}
-        onGestureEnd={() => dispatch({ type: 'commitCheckpoint' })}
-        onRemove={deleteSelected}
-        pxPerSec={pxPerSec}
-        onZoom={onZoom}
-        onZoomSet={onZoomSet}
-        playheadRef={playheadRef}
-        snap={settings.snap}
-      />
-
-      {view === 'feed' && <Feed onRemix={remixScene} onNote={showToast} published={feed} />}
+      {quickOpen && (
+        <QuickEditDialog
+          onClose={() => setQuickOpen(false)}
+          onApply={applyQuickEdit}
+          mediaVersion={mediaVersion}
+          beatVersion={beatVersion}
+          project={project}
+        />
+      )}
 
       {publishOpen && (
         <PublishDialog
@@ -623,8 +996,11 @@ export default function App() {
         />
       )}
 
-      {exportOpen && <ExportDialog project={project} onClose={() => setExportOpen(false)} onToast={showToast} />}
+      {exportOpen && (
+        <ExportDialog project={project} onClose={() => setExportOpen(false)} onToast={showToast} />
+      )}
       {toast && <div className="toast">{toast}</div>}
     </div>
   )
 }
+

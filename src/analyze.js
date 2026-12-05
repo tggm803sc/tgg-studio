@@ -1,0 +1,88 @@
+import { beatGrid, detectBeats, toMono } from './beats.js'
+import { mediaAssets, setAssetBeats } from './assets.js'
+
+// Browser side of beat detection: decode an imported audio Blob into samples,
+// run the pure analysis in beats.js and hang the result on the asset so the
+// timeline markers, quick edit and inspector can read it without re-decoding.
+
+const MAX_ANALYSIS_SECONDS = 30
+
+function decodeContext() {
+  const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext
+  if (!Ctx) return null
+  try {
+    return new Ctx(1, 1, 44100)
+  } catch {
+    return null
+  }
+}
+
+/** Beat times for any asset that knows its tempo. */
+export function beatTimesForAsset(asset) {
+  if (!asset) return []
+  if (Array.isArray(asset.beats) && asset.beats.length) return asset.beats
+  if (asset.kind === 'music' && asset.bpm) return beatGrid({ bpm: asset.bpm }, asset.duration || 16)
+  return []
+}
+
+export function tempoOfAsset(asset) {
+  const bpm = Number(asset && asset.bpm)
+  if (!bpm) return 0
+  return bpm
+}
+
+/** Decode + analyse one imported audio asset (idempotent). */
+export async function analyseAudioAsset(asset) {
+  if (!asset) return null
+  if (asset.bpm && Array.isArray(asset.beats) && asset.beats.length) {
+    return { bpm: asset.bpm, beats: asset.beats, confidence: asset.beatConfidence || 0, cached: true }
+  }
+  if (asset.kind === 'music') {
+    const result = {
+      bpm: asset.bpm,
+      beats: beatGrid({ bpm: asset.bpm }, asset.duration || 16),
+      confidence: 1,
+      synthetic: true,
+    }
+    setAssetBeats(asset.id, result)
+    return result
+  }
+  if (asset.kind !== 'audio' || !asset.blob) return null
+
+  const ctx = decodeContext()
+  if (!ctx) return null
+
+  try {
+    const bytes = await asset.blob.arrayBuffer()
+    const decoded = await ctx.decodeAudioData(bytes)
+    const channels = []
+    for (let c = 0; c < decoded.numberOfChannels; c += 1) channels.push(decoded.getChannelData(c))
+    const mono = toMono(channels)
+    const limit = Math.min(mono.length, Math.floor(decoded.sampleRate * MAX_ANALYSIS_SECONDS))
+    const result = detectBeats(mono.subarray(0, limit), decoded.sampleRate)
+    if (result.bpm) {
+      setAssetBeats(asset.id, result)
+      return result
+    }
+    return null
+  } catch (err) {
+    console.warn('[beats] could not analyse', asset.name, err && err.message)
+    return null
+  }
+}
+
+/** Analyse every imported audio asset that has no tempo yet. */
+export async function analysePendingAudio() {
+  const pending = mediaAssets().filter((a) => a.kind === 'audio' && !a.bpm)
+  const found = []
+  for (const asset of pending) {
+    const result = await analyseAudioAsset(asset)
+    if (result && result.bpm) found.push({ id: asset.id, name: asset.name, ...result })
+  }
+  return found
+}
+
+/** The first audio asset that already knows its tempo — the montage reference. */
+export function firstTempoSource() {
+  return mediaAssets().find((a) => a.bpm && beatTimesForAsset(a).length) || null
+}

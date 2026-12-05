@@ -1,44 +1,105 @@
-# TGG Studio
+# TGG CUT STUDIO
 
-A video studio editor that runs entirely in the browser: a media bin, a preview monitor, a
-multi-track timeline, an inspector and an exporter — plus a Feed of published cuts.
+A CapCut/Quik-style video editor that runs entirely in the browser: import your own
+footage, cut it on a multi-track timeline, add captions and music, and export a real
+playable video file. Built on the original TGG Studio codebase (media bin, preview
+monitor, timeline, inspector, exporter, feed) rather than replacing it.
 
-All media is generated procedurally (canvas scenes, vector title cards, synthesised audio), so the
-app needs no asset files and no network. You can drop your own images and videos in as well.
-
-## Run it
+No backend, no API keys, no uploads: media never leaves the device.
 
 ```bash
 npm install
-npm run dev
+npm run dev        # http://localhost:3000
+npm run build      # production bundle in dist/
+npm test           # node --test on the pure model modules
 ```
 
-Then open the URL Vite prints (http://localhost:5173 by default).
-
-```bash
-npm run build     # production build into dist/
-npm run preview   # serve the build locally
-```
-
-Requires Node 18 or newer. React 18 + Vite 5, no other runtime dependencies.
+Requires Node 18+. React 18 + Vite 5. Chrome/Edge/Android Chrome recommended —
+they record MP4 or WebM; Safari can edit but cannot record a canvas.
 
 ## What's in it
 
-- **Studio tab** — media bin (10 procedural scenes, title cards, 6 audio styles, image/video import
-  via drag-and-drop), preview monitor with fit-to-output scaling, transport and scrubbing,
-  multi-track timeline (V1/V2/A1) with drag-move across tracks, edge trim, split, snapping and zoom
-- **Inspector** — per-clip filters, opacity, fades, title text, volume; project aspect (16:9, 9:16,
-  1:1, 4:5), frame rate
-- **Feed tab** — vertical reel feed with likes and comments, plus your own published cuts at the top.
-  **Publish** turns the frame under the playhead into a 9:16 poster and drops the cut into the feed
-- **Export** — records the timeline to WebM with MediaRecorder
-- Undo/redo, autosave to `localStorage`, keyboard shortcuts (Space, S, D, Del, arrows, `+`/`-`, ⌘Z)
+**Editing surface** — dark, dense, professional: media bin, preview monitor with
+transport and guides, inspector, multi-track timeline. Android-first: below 900px the
+app becomes a tabbed shell (Media · Cut · Timeline · Edit) with 44px touch targets and
+safe-area padding; on a PC it is a three-column workspace with the timeline below.
 
-## Notes
+**Importing** — video, images and audio from the device (file picker, drag-and-drop, or
+the rear camera via `capture`). Files are probed for real dimensions and duration, given
+real thumbnails, and persisted as Blobs in IndexedDB so a reload (or reopening a
+project) restores them.
 
-- Use **Chrome** to export: the recorder writes WebM/VP9 via MediaRecorder, which Safari does not
-  support. Editing, the feed and publishing work in Safari.
-- Imported images and videos are session-only — they live as blob URLs and are dropped on reload.
-  Published cut posters survive, because they are stored as data URLs in `localStorage`.
-- The exported WebM has no duration header (browser recording), so some players will only play it
-  start to finish.
+**Timeline** — V1/V2 video, T1 text, A1 audio. Drag to move, drag edges to trim, split
+at the playhead, delete, duplicate, reorder (with ripple re-timing), and combine
+(joining contiguous halves of one clip merges them back into a single clip). Snapping,
+zoom (ctrl+scroll, ±, Fit), frame stepping, undo/redo.
+
+**Text and captions** — title cards, lower thirds and wrapped multi-line captions with
+layout, size, alignment, colour, accent bar and fades. Edited live in the inspector and
+drawn by the same compositor that exports.
+
+**Audio** — procedural music styles (phonk, trap, rnb, lofi, house, cinematic) rendered
+by a WebAudio synth, plus your own audio files with per-clip volume, mute and fade-out.
+Imported audio is decoded and mixed into the export.
+
+**Looks and motion** — ten grades, six transitions (fade, slide, zoom, wipe, whip),
+opacity, in/out fades, ken-burns push on stills, and 0.25×–4× speed that also drives
+audio playback rate.
+
+**Quick edit** — pick footage, choose a style (Punchy / Cinematic / Retro / Clean), an
+aspect, a title and music, and it assembles a transitioned montage with a caption and
+soundtrack that you can keep editing.
+
+**Projects** — autosaving library with thumbnails: create, open, rename, duplicate and
+delete. The project pointer survives a reload.
+
+**Export** — records the composited timeline in real time through `MediaRecorder` into a
+real MP4 (H.264/AAC) where the browser genuinely supports it, falling back through WebM
+VP9/VP8. The container is chosen by *constructing* reciders rather than trusting
+`isTypeSupported()`, which lies about MP4 in Chrome.
+
+## Architecture
+
+```
+src/
+  App.jsx            editor shell: state, transport, actions, mobile tabs
+  editor.js          pure timeline model (clip math, split/trim/speed/join/arrange)
+  render.js          canvas compositor: layers, grades, transitions, ken burns
+  transitions.js     transition definitions + progress as a pure function
+  media.js           keeps <video>/<audio> elements aligned with the timeline
+  assets.js          asset registry: procedural scenes, titles, music, imports
+  importer.js        device import, probing, IndexedDB persistence, restore
+  mediaStore.js      IndexedDB blob store
+  projects.js        project library (JSON) + thumbnails
+  quickEdit.js       pure montage planner
+  export.js          MediaRecorder pipeline + soundtrack mixing
+  audio.js           procedural soundtrack synth (preview + export scheduling)
+  visuals.js         procedural scene renderers
+  storage.js         settings/feed storage + legacy single-project migration
+  components/        MediaBin, Preview, Timeline, Inspector, dialogs, Feed, Icons
+  cut.css            design layer + Android-first shell
+docs/INTERFACES.md   module contracts for parallel workstreams
+```
+
+Everything that decides *what a frame looks like* is a pure function of
+`(project, time)`, which is why the preview, the timeline thumbnails and the exported
+file agree.
+
+## Testing
+
+`npm test` covers the model: speed/source mapping, speed-preserving trims, split at
+speed, join/merge, ripple arrange, order shifting, project normalisation, transition
+progress, quick-edit planning and the project library.
+
+The integration paths (import → play → split/trim → text → export → reload) were
+exercised in a real Chromium session during development; see `docs/INTERFACES.md` for
+the exact observations and for what is still unverified.
+
+## Limits
+
+- Export is wall-clock: a 30s cut takes about 30s to record. Keep the tab in the
+  foreground.
+- Imported video audio is muted by design; the soundtrack comes from the A1 track.
+- Browser-recorded WebM carries no duration header in some players; MP4 does.
+- Media lives in this browser profile only (IndexedDB). Clearing site data removes it;
+  a project still opens, and its clips are flagged as missing media rather than deleted.

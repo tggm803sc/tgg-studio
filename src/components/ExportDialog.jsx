@@ -181,15 +181,17 @@ export default function ExportDialog({ project, onClose, onToast }) {
                 page, then export again to capture sound.
               </p>
             )}
-            <p className="modal-note">
-              Browser-recorded WebM carries no duration header, so some players will only play it start to finish
-              rather than letting you scrub.
-            </p>
+            {result.container === 'webm' && (
+              <p className="modal-note">
+                Browser-recorded WebM carries no duration header, so some players will only play it start to finish
+                rather than letting you scrub.
+              </p>
+            )}
             <div className="modal-actions">
               <button
                 className="primary-btn"
                 onClick={() => {
-                  downloadBlob(result.blob, safeFilename(project.name))
+                  downloadBlob(result.blob, safeFilename(project.name, result.mimeType))
                   onToast('Download started')
                 }}
               >
