@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { containerOf, finalizeRecording, safeFilename } from '../src/exportFile.js'
+import { blobHasAudio, containerOf, finalizeRecording, safeFilename } from '../src/exportFile.js'
+
+const ascii = (text) => new TextEncoder().encode(text)
 
 test('the download filename follows the container that was actually recorded', () => {
   assert.equal(containerOf('video/mp4;codecs=avc1.42E01E'), 'mp4')
@@ -16,6 +18,28 @@ test('the download filename follows the container that was actually recorded', (
 test('an empty recording is an error, not a zero-byte download', () => {
   assert.throws(() => finalizeRecording({ blob: new Blob([]), mimeType: 'video/mp4', duration: 3 }), /empty file/)
   assert.throws(() => finalizeRecording({}), /empty file/)
+})
+
+test('a recording whose audio track was dropped is not reported as having sound', () => {
+  // Chrome constructs the MP4 recorder with audio and muxes a video-only file.
+  const silentMp4 = ascii('....ftypisom....moov....avc1....vide....stsd....mdat')
+  assert.equal(blobHasAudio(silentMp4, 'video/mp4;codecs=avc1.42E01E'), false)
+
+  // compressed frame data can contain marker-looking bytes; only metadata counts
+  const falsePositive = ascii('....ftypisom....moov....avc1....vide....mdat....OpusAAC xyz')
+  assert.equal(blobHasAudio(falsePositive, 'video/mp4'), false)
+
+  const mp4WithAudio = ascii('....ftypisom....moov....avc1....soun....mp4a....esds....mdat')
+  assert.equal(blobHasAudio(mp4WithAudio, 'video/mp4'), true)
+
+  const webmWithAudio = ascii('\x1aE\xdf\xa3....V_VP9....A_OPUS....OpusHead')
+  assert.equal(blobHasAudio(webmWithAudio, 'video/webm;codecs=vp9,opus'), true)
+
+  const webmSilent = ascii('\x1aE\xdf\xa3....V_VP9....')
+  assert.equal(blobHasAudio(webmSilent, 'video/webm'), false)
+
+  assert.equal(blobHasAudio(new Uint8Array(0), 'video/mp4'), false)
+  assert.equal(blobHasAudio(null, 'video/mp4'), false)
 })
 
 test('a finished recording keeps its duration, dimensions and audio flags', () => {

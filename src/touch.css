@@ -1,0 +1,54 @@
+/* ---- touch targets ---------------------------------------------------
+   Phones report `pointer: coarse`. Measured on a 412 x 915 viewport before
+   this sheet existed: media bin add/delete 19x19, undo/redo 32x30, stage
+   tools 29 px tall, zoom buttons 31x31, trim handles 22 px wide — all under
+   the 44 px guidance. cut.css only widens the trim handles to 24 px for
+   coarse pointers, so the sizes below are the ones a thumb actually hits.
+   This sheet is imported after cut.css, so it wins on ties.
+   -------------------------------------------------------------------- */
+@media (pointer: coarse) {
+  .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .bin-add,
+  .bin-del {
+    width: 44px;
+    height: 44px;
+    margin: -6px -4px -6px 0;
+    padding: 0;
+  }
+
+  .bin-del {
+    margin-left: -2px;
+  }
+
+  .stage-tools .ghost-btn,
+  .stage-tools .primary-btn,
+  .panel-head .mini-btn,
+  .bin-tabs button,
+  .ghost-btn,
+  .primary-btn {
+    min-height: 44px;
+  }
+
+  .stage-tools .ghost-btn,
+  .stage-tools .primary-btn {
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+
+  .tl-zoom .mini-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .clip .trim {
+    width: 34px;
+  }
+
+  .clip .trim::after {
+    width: 3px;
+  }
+}

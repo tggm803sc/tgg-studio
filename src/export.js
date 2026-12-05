@@ -3,7 +3,7 @@ import { pauseAllVideos, syncMediaElements } from './media'
 import { projectDuration, sourceTime } from './editor'
 import { getAsset } from './assets'
 import { scheduleSpan } from './audio'
-import { containerOf, finalizeRecording, safeFilename } from './exportFile.js'
+import { blobHasAudio, containerOf, finalizeRecording, safeFilename } from './exportFile.js'
 
 // Container preference: MP4 (H.264/AAC) plays everywhere including Android
 // galleries; WebM is the reliable fallback everywhere else.
@@ -269,6 +269,19 @@ export async function exportProject(project, options = {}) {
 
   const blob = new Blob(chunks, { type: mimeType || 'video/webm' })
 
+  // A track added to the stream is not proof of sound: Chrome's MP4 recorder
+  // accepts the audio track and then muxes a video-only file. Ask the container
+  // whether audio really made it, so the editor can warn instead of handing back
+  // a silent export labelled as having a soundtrack.
+  let audioPresent = audioIncluded
+  if (audioIncluded) {
+    try {
+      audioPresent = blobHasAudio(new Uint8Array(await blob.arrayBuffer()), mimeType || 'video/webm')
+    } catch {
+      audioPresent = false
+    }
+  }
+
   // Some browsers stall the muxer when a silent audio track is attached. Rather
   // than hand back an empty file, re-record without audio and say so.
   if (blob.size === 0 && audioIncluded && !options._audioRetry) {
@@ -286,7 +299,8 @@ export async function exportProject(project, options = {}) {
     frames,
     duration,
     mimeType: mimeType || 'video/webm',
-    audio: audioIncluded,
+    audio: audioPresent,
+    audioDroppedByMuxer: audioIncluded && !audioPresent,
     recorded: Math.round((performance.now() - startedAt) / 1000),
   })
 
@@ -297,7 +311,7 @@ export async function exportProject(project, options = {}) {
     fps,
     width: canvas.width,
     height: canvas.height,
-    audioIncluded,
+    audioIncluded: audioPresent,
     audioRequested: options.audioRequested || withAudio,
   })
 }
