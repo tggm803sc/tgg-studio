@@ -75,8 +75,24 @@ export function probeFile(file) {
 
     if (kind === 'image') {
       const img = new Image()
-      img.src = url
-      img.onload = () =>
+      let settled = false
+      const cleanup = () => {
+        clearTimeout(timer)
+        img.onload = null
+        img.onerror = null
+      }
+      const fail = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        URL.revokeObjectURL(url)
+        reject(new Error(`Could not read ${file.name}`))
+      }
+      const timer = setTimeout(fail, 15000)
+      img.onload = () => {
+        if (settled) return
+        settled = true
+        cleanup()
         resolve({
           kind,
           name,
@@ -87,18 +103,34 @@ export function probeFile(file) {
           height: img.naturalHeight,
           duration: 6,
         })
-      img.onerror = () => {
-        URL.revokeObjectURL(url)
-        reject(new Error(`Could not read ${file.name}`))
       }
+      img.onerror = fail
+      img.src = url
       return
     }
 
     if (kind === 'audio') {
       const audio = document.createElement('audio')
+      let settled = false
+      const cleanup = () => {
+        clearTimeout(timer)
+        audio.onloadedmetadata = null
+        audio.onerror = null
+      }
+      const fail = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        URL.revokeObjectURL(url)
+        reject(new Error(`Could not read ${file.name}`))
+      }
+      const timer = setTimeout(fail, 15000)
       audio.src = url
       audio.preload = 'metadata'
-      audio.onloadedmetadata = () =>
+      audio.onloadedmetadata = () => {
+        if (settled) return
+        settled = true
+        cleanup()
         resolve({
           kind,
           name,
@@ -109,10 +141,8 @@ export function probeFile(file) {
           height: 0,
           duration: Number.isFinite(audio.duration) ? audio.duration : 8,
         })
-      audio.onerror = () => {
-        URL.revokeObjectURL(url)
-        reject(new Error(`Could not read ${file.name}`))
       }
+      audio.onerror = fail
       return
     }
 
