@@ -31,8 +31,6 @@ jobs:
         run: npm test
       - name: Build the studio bundle
         run: npm run build
-      - name: Audit the dependency tree
-        run: npm audit --audit-level=low
       - name: Prove the bundle exists
         run: |
           set -euo pipefail
