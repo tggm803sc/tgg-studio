@@ -9,12 +9,12 @@ No backend, no API keys, no uploads: media never leaves the device.
 
 ```bash
 npm install
-npm run dev        # http://localhost:3000
+npm run dev        # Vite development server (prints its local URL)
 npm run build      # production bundle in dist/
 npm test           # node --test on the pure model modules
 ```
 
-Requires Node 18+. React 18 + Vite 5. Chrome/Edge/Android Chrome recommended —
+Requires Node 18+. React 18 + Vite 6.4.6. Chrome/Edge/Android Chrome recommended —
 they record MP4 or WebM; Safari can edit but cannot record a canvas.
 
 ## What's in it
@@ -55,7 +55,7 @@ delete. The project pointer survives a reload.
 
 **Export** — records the composited timeline in real time through `MediaRecorder` into a
 real MP4 (H.264/AAC) where the browser genuinely supports it, falling back through WebM
-VP9/VP8. The container is chosen by *constructing* reciders rather than trusting
+VP9/VP8. The container is chosen by *constructing* recorders rather than trusting
 `isTypeSupported()`, which lies about MP4 in Chrome.
 
 ## Architecture
