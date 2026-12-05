@@ -7,11 +7,17 @@ import { mediaAssets, setAssetBeats } from './assets.js'
 
 const MAX_ANALYSIS_SECONDS = 30
 
+// Beat detection reads onsets, not fidelity, and `decodeAudioData` resamples to
+// the context rate: decoding a 90 s stereo import at 22.05 kHz keeps the Float32
+// buffer at ~16 MB instead of ~32 MB at 44.1 kHz. Playback still uses the
+// original blob, so nothing the user hears changes.
+const ANALYSIS_SAMPLE_RATE = 22050
+
 function decodeContext() {
   const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext
   if (!Ctx) return null
   try {
-    return new Ctx(1, 1, 44100)
+    return new Ctx(1, 1, ANALYSIS_SAMPLE_RATE)
   } catch {
     return null
   }
@@ -53,13 +59,20 @@ export async function analyseAudioAsset(asset) {
   if (!ctx) return null
 
   try {
-    const bytes = await asset.blob.arrayBuffer()
+    let bytes = await asset.blob.arrayBuffer()
     const decoded = await ctx.decodeAudioData(bytes)
+    // The encoded copy is dead weight once the browser has decoded it; drop it
+    // before the mixdown allocates anything else, so a long import peaks lower.
+    bytes = null
+    const frames = Math.min(
+      Math.floor(decoded.duration * decoded.sampleRate),
+      Math.floor(decoded.sampleRate * MAX_ANALYSIS_SECONDS),
+    )
     const channels = []
-    for (let c = 0; c < decoded.numberOfChannels; c += 1) channels.push(decoded.getChannelData(c))
+    // `subarray` is a view, not a copy, and only the analysed span is mixed down.
+    for (let c = 0; c < decoded.numberOfChannels; c += 1) channels.push(decoded.getChannelData(c).subarray(0, frames))
     const mono = toMono(channels)
-    const limit = Math.min(mono.length, Math.floor(decoded.sampleRate * MAX_ANALYSIS_SECONDS))
-    const result = detectBeats(mono.subarray(0, limit), decoded.sampleRate)
+    const result = detectBeats(mono, decoded.sampleRate)
     if (result.bpm) {
       setAssetBeats(asset.id, result)
       return result

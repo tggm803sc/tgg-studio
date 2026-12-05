@@ -6,22 +6,118 @@ export function containerOf(mime) {
   return (mime || '').includes('mp4') ? 'mp4' : 'webm'
 }
 
-// MP4 declares an audio track with an `soun` handler (and an `mp4a` sample
-// entry); WebM with an `A_*` codec id in its Tracks element.
-const AUDIO_MARKERS = {
-  mp4: ['soun', 'mp4a'],
-  webm: ['A_OPUS', 'A_VORBIS', 'A_AAC', 'OpusHead'],
-}
+// WebM declares audio with an `A_*` codec id (or the OpusHead pre-skip block).
+const WEBM_AUDIO_MARKERS = ['A_OPUS', 'A_VORBIS', 'A_AAC', 'OpusHead']
 
-function findAscii(bytes, needle) {
+// Sample entries a muxer writes for an audio track in `stsd`.
+const AUDIO_SAMPLE_ENTRIES = ['mp4a', 'Opus', 'ac-3', 'ec-3', 'alac', 'fLaC', 'sowt', 'twos', 'lpcm']
+
+const PRINTABLE_TYPE = /^[ -~]{4}$/
+
+function findAscii(bytes, needle, from = 0) {
   const n = needle.length
   const last = bytes.length - n
-  for (let i = 0; i <= last; i += 1) {
+  for (let i = Math.max(0, from); i <= last; i += 1) {
     let j = 0
     while (j < n && bytes[i + j] === needle.charCodeAt(j)) j += 1
     if (j === n) return i
   }
   return -1
+}
+
+function uint32(bytes, at) {
+  return ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0
+}
+
+function typeAt(bytes, at) {
+  return String.fromCharCode(bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3])
+}
+
+/**
+ * Walk ISO-BMFF boxes in `[start, end)`.
+ *
+ * Each box is `size(4) type(4) payload`, with `size === 1` meaning a 64-bit
+ * `largesize` follows the type and `size === 0` meaning "runs to the end".
+ * Iteration stops at the first box that does not look like one, so a truncated
+ * or non-MP4 buffer yields nothing instead of throwing.
+ */
+function* boxList(bytes, start = 0, end = bytes.length) {
+  let at = start
+  while (at + 8 <= end) {
+    const type = typeAt(bytes, at + 4)
+    if (!PRINTABLE_TYPE.test(type)) return
+    const size32 = uint32(bytes, at)
+    let size = size32
+    let header = 8
+    if (size32 === 1) {
+      if (at + 16 > end) return
+      size = uint32(bytes, at + 8) * 4294967296 + uint32(bytes, at + 12)
+      header = 16
+    } else if (size32 === 0) {
+      size = end - at
+    }
+    if (size < header) return
+    yield { type, contentStart: at + header, end: Math.min(at + size, end) }
+    at += size
+  }
+}
+
+function findBox(bytes, type, start = 0, end = bytes.length) {
+  for (const box of boxList(bytes, start, end)) {
+    if (box.type === type) return box
+  }
+  return null
+}
+
+/** Depth-first search for boxes of `type` below `[start, end)`. */
+function* boxesNamed(bytes, type, start, end, depth = 0) {
+  if (depth > 6) return
+  for (const box of boxList(bytes, start, end)) {
+    if (box.type === type) {
+      yield box
+      continue
+    }
+    // frame data is opaque bytes, never walk into it
+    if (box.type === 'mdat' || box.type === 'free' || box.type === 'skip') continue
+    yield* boxesNamed(bytes, type, box.contentStart, box.end, depth + 1)
+  }
+}
+
+/**
+ * Find a `moov` box, including in a window that starts mid-file.
+ *
+ * A window sliced from the end of a large export does not begin on a box
+ * boundary, so the top-level walk finds nothing; the box is then located by its
+ * type field and its size read backwards.
+ */
+function locateMoov(bytes) {
+  const top = findBox(bytes, 'moov')
+  if (top) return top
+  let at = findAscii(bytes, 'moov')
+  while (at >= 4) {
+    const boxStart = at - 4
+    const size = uint32(bytes, boxStart)
+    if (size >= 8) return { type: 'moov', contentStart: at + 4, end: Math.min(boxStart + size, bytes.length) }
+    at = findAscii(bytes, 'moov', at + 1)
+  }
+  return null
+}
+
+/** Does this `moov` describe an audio track? */
+function moovHasAudio(bytes, moov) {
+  for (const hdlr of boxesNamed(bytes, 'hdlr', moov.contentStart, moov.end)) {
+    // hdlr payload: version/flags(4) pre_defined(4) handler_type(4) …
+    if (hdlr.contentStart + 12 > hdlr.end) continue
+    if (typeAt(bytes, hdlr.contentStart + 8) === 'soun') return true
+  }
+  for (const stsd of boxesNamed(bytes, 'stsd', moov.contentStart, moov.end)) {
+    // stsd payload: version/flags(4) entry_count(4) then one box per sample entry
+    if (stsd.contentStart + 8 > stsd.end) continue
+    for (const entry of boxList(bytes, stsd.contentStart + 8, stsd.end)) {
+      if (AUDIO_SAMPLE_ENTRIES.includes(entry.type)) return true
+    }
+  }
+  return false
 }
 
 /**
@@ -30,23 +126,17 @@ function findAscii(bytes, needle) {
  * Chrome constructs an MP4 recorder happily and then drops the audio track while
  * muxing, so "we attached a track to the stream" is not evidence that the file
  * has sound. The container is the only honest source of truth: MP4 describes its
- * tracks with `mp4a`/`Opus` sample entries, WebM with an `A_OPUS`/`A_VORBIS`
- * codec id. Used by `exportProject` so a silent file is never reported as having
- * a soundtrack.
+ * tracks in the `moov` box (`hdlr` handler type, `stsd` sample entries), WebM
+ * with an `A_OPUS`/`A_VORBIS` codec id. Frame data is never searched for
+ * marker-looking bytes, so a video-only file cannot be misreported.
  */
 export function blobHasAudio(bytes, mimeType = '') {
   if (!bytes || !bytes.length) return false
-  const container = containerOf(mimeType)
-  const markers = AUDIO_MARKERS[container] || AUDIO_MARKERS.webm
-  let scope = bytes
-  if (container === 'mp4') {
-    // Scan metadata only. Compressed frame data is arbitrary bytes, so a
-    // video-only file can contain "Opus"/"mp4a" by chance; the moov box (which
-    // precedes mdat in everything MediaRecorder writes) is unambiguous.
-    const mdat = findAscii(bytes, 'mdat')
-    if (mdat > 8) scope = bytes.subarray(0, mdat)
+  if (containerOf(mimeType) === 'mp4') {
+    const moov = locateMoov(bytes)
+    return moov ? moovHasAudio(bytes, moov) : false
   }
-  return markers.some((marker) => findAscii(scope, marker) >= 0)
+  return WEBM_AUDIO_MARKERS.some((marker) => findAscii(bytes, marker) >= 0)
 }
 
 /** How much of an export the audio probe is allowed to look at. */
