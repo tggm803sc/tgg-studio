@@ -1,5 +1,6 @@
 import { beatGrid, detectBeats, toMono } from './beats.js'
 import { mediaAssets, setAssetBeats } from './assets.js'
+import { isWavBlob, readWavAnalysis } from './wavPcm.js'
 
 // Browser side of beat detection: decode an imported audio Blob into samples,
 // run the pure analysis in beats.js and hang the result on the asset so the
@@ -14,6 +15,23 @@ function decodeContext() {
     return new Ctx(1, 1, 44100)
   } catch {
     return null
+  }
+}
+
+/**
+ * PCM and float WAV are already samples: the chunked reader in wavPcm.js takes
+ * the head of the file, so a long import no longer has to be decoded whole
+ * before the first onset can be measured. `handled: false` means "not a WAV I
+ * can read", and the asset goes to the browser decoder as before.
+ */
+async function analyseChunkedWav(asset) {
+  if (!(await isWavBlob(asset.blob))) return { handled: false }
+  try {
+    const wav = await readWavAnalysis(asset.blob)
+    return { handled: true, result: detectBeats(wav.samples, wav.sampleRate) }
+  } catch (err) {
+    console.warn('[beats] chunked wav read fell back', asset.name, err && err.message)
+    return { handled: false }
   }
 }
 
@@ -48,6 +66,13 @@ export async function analyseAudioAsset(asset) {
     return result
   }
   if (asset.kind !== 'audio' || !asset.blob) return null
+
+  const chunked = await analyseChunkedWav(asset)
+  if (chunked.handled) {
+    if (!chunked.result || !chunked.result.bpm) return null
+    setAssetBeats(asset.id, chunked.result)
+    return chunked.result
+  }
 
   const ctx = decodeContext()
   if (!ctx) return null
