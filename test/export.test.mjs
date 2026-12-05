@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { blobHasAudio, containerOf, finalizeRecording, safeFilename } from '../src/exportFile.js'
+import { blobHasAudio, containerOf, fileHasAudio, finalizeRecording, safeFilename } from '../src/exportFile.js'
 
 const ascii = (text) => new TextEncoder().encode(text)
 
@@ -62,4 +62,41 @@ test('a finished recording keeps its duration, dimensions and audio flags', () =
   assert.equal(result.audioRequested, true)
   assert.equal(result.audioIncluded, false)
   assert.equal(safeFilename('cut', result.mimeType), 'cut.mp4')
+})
+
+function countingBlob(parts) {
+  const blob = new Blob(parts)
+  const orig = blob.slice.bind(blob)
+  let read = 0
+  blob.slice = (start, end) => {
+    // The probe may call slice(start) for "to the end of the blob".
+    read += Math.max(0, (end === undefined ? blob.size : end) - start)
+    return orig(start, end)
+  }
+  return { blob, bytesRead: () => read }
+}
+
+const MB = 1024 * 1024
+
+test('the audio probe reads bounded windows instead of the whole export', async () => {
+  const marker = new TextEncoder().encode('A_OPUS')
+  const { blob, bytesRead } = countingBlob([marker, new Uint8Array(12 * MB)])
+  assert.equal(await fileHasAudio(blob, 'video/webm'), true, 'audio in the header is found')
+  assert.ok(bytesRead() <= 4 * MB, `read ${bytesRead()} bytes of a 12 MB file`)
+})
+
+test('a media file whose track table is written last is still detected', async () => {
+  const marker = new TextEncoder().encode('....soun....')
+  const { blob, bytesRead } = countingBlob([new Uint8Array(6 * MB), marker])
+  assert.equal(await fileHasAudio(blob, 'video/mp4'), true, 'moov after mdat is found')
+  assert.ok(bytesRead() <= 8 * MB, `read ${bytesRead()} bytes of a 6 MB file`)
+})
+
+test('a large video-only file is not reported as having sound', async () => {
+  const { blob, bytesRead } = countingBlob([new Uint8Array(10 * MB)])
+  assert.equal(await fileHasAudio(blob, 'video/mp4'), false)
+  assert.equal(await fileHasAudio(blob, 'video/webm'), false)
+  assert.ok(bytesRead() <= 24 * MB)
+  assert.equal(await fileHasAudio(null, 'video/mp4'), false)
+  assert.equal(await fileHasAudio(new Blob([]), 'video/mp4'), false)
 })

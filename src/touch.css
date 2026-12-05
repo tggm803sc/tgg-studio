@@ -51,4 +51,19 @@
   .clip .trim::after {
     width: 3px;
   }
+
+  /* Transport and the preview's Guides toggle are fine-motor controls on a
+     desktop and thumb-sized ones on a phone. */
+  .t-btn,
+  .guides-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* The project name is an inline input in the top bar: 16 px tall is a
+     miss-and-rename-someone-else's-project tap. */
+  .project-name {
+    min-height: 44px;
+    padding: 8px 10px;
+  }
 }

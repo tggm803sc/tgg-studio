@@ -49,6 +49,29 @@ export function blobHasAudio(bytes, mimeType = '') {
   return markers.some((marker) => findAscii(scope, marker) >= 0)
 }
 
+/** How much of an export the audio probe is allowed to look at. */
+export const AUDIO_SCAN_LIMIT = 4 * 1024 * 1024
+
+/**
+ * Does this finished file carry audio, without reading all of it?
+ *
+ * Track tables live in the header (and, for a muxer that writes `moov` last, in
+ * the trailer), so two bounded windows answer the question. Reading the whole
+ * blob instead would copy a multi-hundred-megabyte export into memory on a
+ * phone for no extra information. `Blob.slice`/`arrayBuffer` exist in browsers
+ * and in Node 18+, so this stays testable outside a browser.
+ */
+export async function fileHasAudio(blob, mimeType = '') {
+  if (!blob || !blob.size) return false
+  const limit = Math.min(blob.size, AUDIO_SCAN_LIMIT)
+  const head = new Uint8Array(await blob.slice(0, limit).arrayBuffer())
+  if (blobHasAudio(head, mimeType)) return true
+  if (containerOf(mimeType) !== 'mp4' || blob.size <= limit) return false
+  // A muxer that writes moov after mdat puts the track table at the end.
+  const tail = new Uint8Array(await blob.slice(blob.size - limit).arrayBuffer())
+  return blobHasAudio(tail, mimeType)
+}
+
 export function safeFilename(name, mimeType) {
   const base = (name || 'tgg-cut').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
   return `${base || 'tgg-cut'}.${containerOf(mimeType)}`

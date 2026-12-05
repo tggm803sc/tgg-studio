@@ -22,8 +22,8 @@ tone and a 15.8 MB 90 s stereo track.
 | Area | Result |
 |---|---|
 | Unit tests before | 62 pass / 0 fail |
-| Unit tests after | 66 pass / 0 fail (4 new) |
-| Build | exit 0, 60 modules, `index-BqFGiGN2.js` 271.84 kB (87.25 kB gzip), CSS 45.82 kB |
+| Unit tests after | 69 pass / 0 fail (7 new) |
+| Build | exit 0, 60 modules, `index-BDCJoSGV.js` 272.09 kB (87.34 kB gzip), CSS 45.82 kB |
 | Android tab shell | pass, no horizontal overflow at 412 px |
 | Import (images, audio) | pass, 5 files, real thumbnails and durations |
 | Large media (15.8 MB / 90 s WAV) | pass, imported in 4.1 s |
@@ -90,6 +90,24 @@ offers as a fix is `vite@8.4.1`, a major upgrade that also requires a `@vitejs/p
 major (its peer range stops at Vite 7). That is not a forced upgrade to make inside a QA
 pass: it belongs in its own PR with the full test/build matrix. Runtime exposure of the
 shipped app is nil — `dist/` is static HTML, JS and CSS.
+
+## Second review pass
+
+Independent review of the published commit (`dfdcaad`) plus an upgrade probe:
+
+- **The audio probe read the whole file.** `exportProject` built a `Uint8Array` of the entire export just to look at container metadata — a second in-memory copy of a file that can be hundreds of megabytes on a phone. `fileHasAudio` now reads at most two 4 MB windows (head, plus the trailer for an MP4 written with `moov` last); three tests pin the byte budget and the trailer case.
+- **Three fine-motor controls were still under 44 px.** Measured at 412 px with `pointer: coarse`: transport buttons 34×32, Guides 24 px tall, the project-name field 16.5 px tall. `.t-btn`, `.guides-btn` and `.project-name` are now 44 px tall; re-measured 44×44, 66×44 and 41×44 with no horizontal overflow. Trim handles stay 34 px wide on purpose — a 412 px timeline cannot spare 44 px twice, and the clip body drags too.
+- **Memory:** importing a 15.8 MB / 90 s stereo WAV raised the JS heap from 7.5 MB to 108.9 MB. That is the dominant cost of a large import and the number to watch on a phone.
+- **Android UA run:** with a Pixel / Android 14 UA string the app renders at 412×915, `(pointer: coarse)` is true, there is no horizontal overflow, and `MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.42E01E,m4a.40.2')` is false while the export still completes as `video/mp4;codecs=avc1.42E01E` through the next candidate in `pickMimeType`.
+- **Cancel and restart:** cancelling mid-render returns to idle with no error; the next export of the same 11 s cut finished in about 27 s at 0.7 MB, with no "no sound" warning.
+- **Reload recovery:** reloading the page restored the project (5 clips) with no dialog left open, and export stayed usable.
+- **Backgrounding is still unverified.** Two attempts to freeze the renderer (CDP `Page.setWebLifecycleState`) mid-export left the headless page unresponsive for the rest of the run. The app itself came back on reload, but that proves nothing about a real Android background/foreground cycle — test it on the phone.
+
+## Dependency advisories — measured path
+
+`npm audit` reports `vite` high (`<=6.4.3`) and `esbuild` moderate (`<=0.24.2`, pulled in by vite as `^0.21.3`). npm's suggested fix is `vite@8.4.1`, a major that also needs `@vitejs/plugin-react@6` (peer `vite: ^8`).
+
+A smaller path is verified: **`vite@6.4.6`**. It is outside the vulnerable range, depends on `esbuild ^0.25.0`, and the installed `@vitejs/plugin-react@4.7.0` already declares `vite: ^4.2.0 || ^5 || ^6 || ^7`. Tested in a scratch copy of this tree: install clean, `npm test` 66/66 (that commit's suite), `vite build` exit 0 (56 modules, 273.81 kB JS at 88.04 kB gzip), and `npm audit` reports **0 vulnerabilities**. Both packages are dev-only and absent from `dist/`; the upgrade belongs in its own PR, not this one.
 
 ## TGG Mobile Companion — assessment
 

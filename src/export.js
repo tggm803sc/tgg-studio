@@ -3,7 +3,7 @@ import { pauseAllVideos, syncMediaElements } from './media'
 import { projectDuration, sourceTime } from './editor'
 import { getAsset } from './assets'
 import { scheduleSpan } from './audio'
-import { blobHasAudio, containerOf, finalizeRecording, safeFilename } from './exportFile.js'
+import { containerOf, fileHasAudio, finalizeRecording, safeFilename } from './exportFile.js'
 
 // Container preference: MP4 (H.264/AAC) plays everywhere including Android
 // galleries; WebM is the reliable fallback everywhere else.
@@ -276,7 +276,7 @@ export async function exportProject(project, options = {}) {
   let audioPresent = audioIncluded
   if (audioIncluded) {
     try {
-      audioPresent = blobHasAudio(new Uint8Array(await blob.arrayBuffer()), mimeType || 'video/webm')
+      audioPresent = await fileHasAudio(blob, mimeType || 'video/webm')
     } catch {
       audioPresent = false
     }
